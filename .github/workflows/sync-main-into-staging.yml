@@ -29,6 +29,7 @@ jobs:
           ahead=$(gh api "repos/$GITHUB_REPOSITORY/compare/staging...main" --jq '.ahead_by')
           echo "ahead=$ahead" >> "$GITHUB_OUTPUT"
 
+      # PRs opened with GITHUB_TOKEN do not start CI.
       - name: Get sync token
         if: steps.compare.outputs.ahead != '0'
         id: token

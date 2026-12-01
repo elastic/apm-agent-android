@@ -1,0 +1,54 @@
+---
+name: Sync main into staging
+
+on:
+  schedule:
+    - cron: '0 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-main-into-staging
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Compare main with staging
+        id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          ahead=$(gh api "repos/$GITHUB_REPOSITORY/compare/staging...main" --jq '.ahead_by')
+          echo "ahead=$ahead" >> "$GITHUB_OUTPUT"
+
+      # PRs opened with GITHUB_TOKEN do not start CI.
+      - name: Get sync token
+        if: steps.compare.outputs.ahead != '0'
+        id: token
+        uses: elastic/oblt-actions/github/create-token@v1
+
+      - name: Open or reuse the sync pull request
+        if: steps.compare.outputs.ahead != '0'
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+        shell: bash
+        run: |
+          pull_request=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+            -f state=open -f base=staging -f "head=$GITHUB_REPOSITORY_OWNER:main" \
+            --jq '.[0].number // empty')
+          if [[ -z "$pull_request" ]]; then
+            pull_request=$(gh pr create --repo "$GITHUB_REPOSITORY" \
+              --head main --base staging \
+              --title 'Merge main into staging' \
+              --body 'Keep staging current with changes from main.')
+          fi
+          gh pr merge "$pull_request" --repo "$GITHUB_REPOSITORY" --auto --merge

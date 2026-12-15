@@ -18,6 +18,18 @@
  */
 package co.elastic.otel.android.functional
 
+import android.app.Activity
+import android.os.Bundle
+import android.os.Looper
+import android.graphics.Canvas
+import android.view.View
+import co.elastic.otel.android.features.screen.ActivityScreenTrackingStrategy
+import co.elastic.otel.android.features.screen.ScreenTrackingStrategy
+import co.elastic.otel.android.features.screen.ScreenResolver
+import java.io.Closeable
+import org.robolectric.Robolectric
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.GraphicsMode
 import co.elastic.otel.android.ElasticApmAgent
 import co.elastic.otel.android.features.diskbuffering.DiskBufferingConfiguration
 import co.elastic.otel.android.test.exporter.InMemoryExporterProvider
@@ -47,6 +59,7 @@ import org.robolectric.RuntimeEnvironment
 import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 class ScreenTrackingTest {
     private lateinit var agent: ElasticApmAgent
     private val exporters = InMemoryExporterProvider()
@@ -56,8 +69,14 @@ class ScreenTrackingTest {
 
     @Before
     fun setUp() {
+        buildAgent()
+    }
+
+    private fun buildAgent(strategy: ScreenTrackingStrategy? = ActivityScreenTrackingStrategy(RuntimeEnvironment.getApplication())) {
+        exporters.reset()
         agent = ElasticApmAgent.builder(RuntimeEnvironment.getApplication())
             .setExportUrl("http://localhost:4318")
+            .setScreenTrackingStrategy(strategy)
             .setDiskBufferingConfiguration(DiskBufferingConfiguration.disabled())
             .addSpanExporterInterceptor { exporter ->
                 object : SpanExporter by exporter {
@@ -168,6 +187,141 @@ class ScreenTrackingTest {
         assertThat(spans.getValue("with-key").attributes.get(AttributeKey.stringKey("test.context"))).isEqualTo("kept")
         assertThat(spans.getValue("explicit-child").parentSpanId).isEqualTo(explicitParent.spanContext.spanId)
         assertThat(spans.getValue("after").parentSpanContext.isValid).isFalse()
+    }
+
+    private fun emitLog() {
+        agent.getOpenTelemetry().logsBridge.get("screen-test").logRecordBuilder().setBody("screen").emit()
+    }
+
+    private fun drawFrames() {
+        shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+    }
+
+    open class HomeActivity : Activity() {
+        var draws = 0
+        override fun onCreate(savedInstanceState: Bundle?) {
+            super.onCreate(savedInstanceState)
+            setContentView(object : View(this) {
+                override fun onDraw(canvas: Canvas) {
+                    draws++
+                    super.onDraw(canvas)
+                }
+            })
+        }
+    }
+    class DetailsActivity : HomeActivity()
+    class FinishingActivity : Activity() {
+        override fun onCreate(savedInstanceState: Bundle?) {
+            super.onCreate(savedInstanceState)
+            finish()
+        }
+    }
+
+    @Test
+    fun `Activity load ends after its first real window draw`() {
+        val activity = Robolectric.buildActivity(HomeActivity::class.java).create()
+        assertThat(exportedSpans).isEmpty()
+        assertThat(activity.get().draws).isZero()
+        activity.start().resume()
+        assertThat(activity.get().draws).isZero()
+        assertThat(exportedSpans).isEmpty()
+        activity.visible()
+        drawFrames()
+        assertThat(activity.get().draws).isGreaterThan(0)
+        assertThat(exportedSpans).hasSize(1)
+        assertThat(exportedSpans.single().name).isEqualTo("elastic.app.screen.load")
+        assertThat(exportedSpans.single().attributes.get(screenName)).isEqualTo("HomeActivity")
+        activity.get().window.decorView.invalidate()
+        drawFrames()
+        assertThat(exportedSpans).hasSize(1)
+        activity.pause().stop().destroy()
+    }
+
+    @Test
+    fun `Activities return to the current screen without loads and recreation creates a load`() {
+        val home = Robolectric.buildActivity(HomeActivity::class.java).setup().visible()
+        drawFrames()
+        home.pause().stop()
+        val details = Robolectric.buildActivity(DetailsActivity::class.java).setup().visible()
+        drawFrames()
+        emitLog()
+        details.pause().stop().destroy()
+        home.restart().start().resume().visible()
+        drawFrames()
+        emitLog()
+        assertThat(exportedSpans.map { it.attributes.get(screenName) }).containsExactly("HomeActivity", "DetailsActivity")
+        assertThat(exporters.getFinishedLogRecords().map { it.attributes.get(screenName) }).containsExactly("DetailsActivity", "HomeActivity")
+        home.recreate().visible()
+        drawFrames()
+        assertThat(exportedSpans.map { it.attributes.get(screenName) }).containsExactly("HomeActivity", "DetailsActivity", "HomeActivity")
+        home.pause().stop().destroy()
+    }
+
+    @Test
+    fun `an Activity finishing in onCreate exports its load without drawing`() {
+        val activity = Robolectric.buildActivity(FinishingActivity::class.java).create()
+        assertThat(activity.get().isFinishing).isTrue()
+        assertThat(exportedSpans).isEmpty()
+        activity.destroy()
+        assertThat(exportedSpans).hasSize(1)
+        assertThat(exportedSpans.single().attributes.get(screenName)).isEqualTo("FinishingActivity")
+    }
+
+    @Test
+    fun `resolvers rename or exclude Activities and resolve each only once`() {
+        agent.close()
+        val resolved = mutableListOf<Activity>()
+        buildAgent(ActivityScreenTrackingStrategy(RuntimeEnvironment.getApplication(), ScreenResolver {
+            resolved.add(it)
+            if (it is DetailsActivity) null else "Home"
+        }))
+        val home = Robolectric.buildActivity(HomeActivity::class.java).setup().visible()
+        drawFrames()
+        home.pause().stop()
+        val excluded = Robolectric.buildActivity(DetailsActivity::class.java).setup().visible()
+        drawFrames()
+        emitLog()
+        assertThat(exportedSpans.map { it.attributes.get(screenName) }).containsExactly("Home")
+        assertThat(exporters.getFinishedLogRecords().single().attributes.get(screenName)).isEqualTo("Home")
+        excluded.pause().stop().destroy()
+        home.restart().start().resume().visible()
+        drawFrames()
+        assertThat(resolved).containsExactly(home.get(), excluded.get())
+        home.pause().stop().destroy()
+    }
+
+    @Test
+    fun `null strategy disables detection and keeps manual recording available`() {
+        agent.close()
+        buildAgent(null)
+        val activity = Robolectric.buildActivity(HomeActivity::class.java).setup().visible()
+        drawFrames()
+        emitLog()
+        assertThat(exportedSpans).isEmpty()
+        assertThat(exporters.getFinishedLogRecords().single().attributes.get(screenName)).isNull()
+        val load = agent.getScreenRecorder().startScreenLoad("Compose destination")
+        emitLog()
+        load.end()
+        assertThat(exportedSpans.single().attributes.get(screenName)).isEqualTo("Compose destination")
+        assertThat(exporters.getFinishedLogRecords().last().attributes.get(screenName)).isEqualTo("Compose destination")
+        activity.pause().stop().destroy()
+    }
+
+    @Test
+    fun `custom strategy receives the recorder and closes once with the agent`() {
+        agent.close()
+        var closes = 0
+        buildAgent(ScreenTrackingStrategy { recorder ->
+            val load = recorder.startScreenLoad("Custom")
+            load.end()
+            Closeable { closes++ }
+        })
+        emitLog()
+        assertThat(exportedSpans.single().attributes.get(screenName)).isEqualTo("Custom")
+        assertThat(exporters.getFinishedLogRecords().single().attributes.get(screenName)).isEqualTo("Custom")
+        agent.close()
+        agent.close()
+        assertThat(closes).isEqualTo(1)
     }
 
 }

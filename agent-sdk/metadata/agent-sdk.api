@@ -29,6 +29,7 @@ public final class co/elastic/otel/android/ElasticApmAgent$Builder {
 	public final fun setManagementUrl (Ljava/lang/String;)Lco/elastic/otel/android/ElasticApmAgent$Builder;
 	public final fun setProcessorFactory (Lco/elastic/otel/android/processors/ProcessorFactory;)Lco/elastic/otel/android/ElasticApmAgent$Builder;
 	public final fun setResourceInterceptor (Lco/elastic/otel/android/interceptor/Interceptor;)Lco/elastic/otel/android/ElasticApmAgent$Builder;
+	public final fun setScreenTrackingStrategy (Lco/elastic/otel/android/features/screen/ScreenTrackingStrategy;)Lco/elastic/otel/android/ElasticApmAgent$Builder;
 	public final fun setServiceName (Ljava/lang/String;)Lco/elastic/otel/android/ElasticApmAgent$Builder;
 	public final fun setServiceVersion (Ljava/lang/String;)Lco/elastic/otel/android/ElasticApmAgent$Builder;
 	public final fun setSessionSampleRate (D)Lco/elastic/otel/android/ElasticApmAgent$Builder;
@@ -122,6 +123,13 @@ public final class co/elastic/otel/android/features/diskbuffering/DiskBufferingC
 	public final fun enabled ()Lco/elastic/otel/android/features/diskbuffering/DiskBufferingConfiguration;
 }
 
+public final class co/elastic/otel/android/features/screen/ActivityScreenTrackingStrategy : co/elastic/otel/android/features/screen/ScreenTrackingStrategy {
+	public fun <init> (Landroid/app/Application;)V
+	public fun <init> (Landroid/app/Application;Lco/elastic/otel/android/features/screen/ScreenResolver;)V
+	public synthetic fun <init> (Landroid/app/Application;Lco/elastic/otel/android/features/screen/ScreenResolver;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun start (Lco/elastic/otel/android/features/screen/ScreenRecorder;)Ljava/io/Closeable;
+}
+
 public abstract interface class co/elastic/otel/android/features/screen/ScreenLoad {
 	public abstract fun end ()V
 }
@@ -129,6 +137,14 @@ public abstract interface class co/elastic/otel/android/features/screen/ScreenLo
 public abstract interface class co/elastic/otel/android/features/screen/ScreenRecorder {
 	public abstract fun setCurrentScreen (Ljava/lang/String;)V
 	public abstract fun startScreenLoad (Ljava/lang/String;)Lco/elastic/otel/android/features/screen/ScreenLoad;
+}
+
+public abstract interface class co/elastic/otel/android/features/screen/ScreenResolver {
+	public abstract fun resolve (Ljava/lang/Object;)Ljava/lang/String;
+}
+
+public abstract interface class co/elastic/otel/android/features/screen/ScreenTrackingStrategy {
+	public abstract fun start (Lco/elastic/otel/android/features/screen/ScreenRecorder;)Ljava/io/Closeable;
 }
 
 public abstract interface class co/elastic/otel/android/features/session/Session {

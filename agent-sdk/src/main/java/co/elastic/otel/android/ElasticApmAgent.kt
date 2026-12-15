@@ -26,7 +26,10 @@ import co.elastic.otel.android.connectivity.ExportEndpointConfiguration
 import co.elastic.otel.android.exporters.ExporterProvider
 import co.elastic.otel.android.exporters.configuration.ExportProtocol
 import co.elastic.otel.android.features.diskbuffering.DiskBufferingConfiguration
+import co.elastic.otel.android.features.screen.ActivityScreenTrackingStrategy
+import co.elastic.otel.android.features.screen.ScreenTrackingStrategy
 import co.elastic.otel.android.features.screen.ScreenRecorder
+import java.util.concurrent.atomic.AtomicBoolean
 import co.elastic.otel.android.features.session.SessionIdGenerator
 import co.elastic.otel.android.interceptor.Interceptor
 import co.elastic.otel.android.internal.api.ManagedElasticOtelAgent
@@ -65,12 +68,17 @@ class ElasticApmAgent internal constructor(
     private val delegate: ManagedElasticOtelAgent,
     private val exportConnectivityManager: ExportConnectivityManager,
     private val centralConfigurationManager: CentralConfigurationManager?,
-    private val sampleRateManager: SampleRateManager?
+    private val sampleRateManager: SampleRateManager?,
+    screenTrackingStrategy: ScreenTrackingStrategy? = null
 ) : ManagedElasticOtelAgentContract {
+
+    private val closed = AtomicBoolean(false)
+    private val screenTrackingInstallation: java.io.Closeable?
 
     init {
         centralConfigurationManager?.initialize(delegate.openTelemetry)
         sampleRateManager?.initialize()
+        screenTrackingInstallation = screenTrackingStrategy?.start(getScreenRecorder())
     }
 
     /** Returns the recorder for screens reported by the application. */
@@ -93,8 +101,11 @@ class ElasticApmAgent internal constructor(
     }
 
     override fun close() {
-        delegate.close()
-        centralConfigurationManager?.close()
+        if (closed.compareAndSet(false, true)) {
+            screenTrackingInstallation?.close()
+            delegate.close()
+            centralConfigurationManager?.close()
+        }
     }
 
     /**
@@ -143,6 +154,7 @@ class ElasticApmAgent internal constructor(
         private var exportHeadersInterceptor: Interceptor<Map<String, String>> = Interceptor.noop()
         private var managementUrl: String? = null
         private var managementAuthentication: Authentication = Authentication.None
+        private var screenTrackingStrategy: ScreenTrackingStrategy? = ActivityScreenTrackingStrategy(application)
         private var sessionIdGenerator: SessionIdGenerator? = null
         private var loggingPolicy: LoggingPolicy? = null
         private var httpSpanInterceptor: Interceptor<SpanData>? = HttpSpanNameInterceptor()
@@ -314,6 +326,11 @@ class ElasticApmAgent internal constructor(
             managementAuthentication = value
         }
 
+        /** Selects screen detection; null disables it while leaving the recorder available. */
+        fun setScreenTrackingStrategy(value: ScreenTrackingStrategy?) = apply {
+            screenTrackingStrategy = value
+        }
+
         internal fun setSessionIdGenerator(value: SessionIdGenerator) = apply {
             sessionIdGenerator = value
         }
@@ -370,7 +387,8 @@ class ElasticApmAgent internal constructor(
                 managedAgentBuilder.build(serviceManager, managedFeatures),
                 exportConnectivityManager,
                 centralConfigurationManager,
-                sampleRateManager
+                sampleRateManager,
+                screenTrackingStrategy
             )
         }
 

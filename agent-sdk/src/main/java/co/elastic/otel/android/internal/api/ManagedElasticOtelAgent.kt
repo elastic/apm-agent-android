@@ -62,10 +62,11 @@ class ManagedElasticOtelAgent private constructor(
     }
 
     override fun getOpenTelemetry(): OpenTelemetry {
-        return openTelemetry.sdk
+        return openTelemetry.api
     }
 
     override fun close() {
+        openTelemetry.screenRecorder.close()
         features.instrumentationManager.close()
         features.diskBufferingManager.close()
         features.elasticClockManager.close()

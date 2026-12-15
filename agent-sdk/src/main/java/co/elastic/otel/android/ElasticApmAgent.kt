@@ -27,7 +27,6 @@ import co.elastic.otel.android.exporters.ExporterProvider
 import co.elastic.otel.android.exporters.configuration.ExportProtocol
 import co.elastic.otel.android.features.diskbuffering.DiskBufferingConfiguration
 import co.elastic.otel.android.features.screen.ScreenRecorder
-import co.elastic.otel.android.internal.features.screen.CurrentScreen
 import co.elastic.otel.android.features.session.SessionIdGenerator
 import co.elastic.otel.android.interceptor.Interceptor
 import co.elastic.otel.android.internal.api.ManagedElasticOtelAgent
@@ -75,7 +74,7 @@ class ElasticApmAgent internal constructor(
     }
 
     /** Returns the recorder for screens reported by the application. */
-    fun getScreenRecorder(): ScreenRecorder = CurrentScreen
+    fun getScreenRecorder(): ScreenRecorder = delegate.openTelemetry.screenRecorder
 
     override fun getOpenTelemetry(): OpenTelemetry {
         return delegate.getOpenTelemetry()
@@ -94,7 +93,6 @@ class ElasticApmAgent internal constructor(
     }
 
     override fun close() {
-        CurrentScreen.clear()
         delegate.close()
         centralConfigurationManager?.close()
     }

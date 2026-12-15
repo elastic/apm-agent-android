@@ -122,8 +122,13 @@ public final class co/elastic/otel/android/features/diskbuffering/DiskBufferingC
 	public final fun enabled ()Lco/elastic/otel/android/features/diskbuffering/DiskBufferingConfiguration;
 }
 
+public abstract interface class co/elastic/otel/android/features/screen/ScreenLoad {
+	public abstract fun end ()V
+}
+
 public abstract interface class co/elastic/otel/android/features/screen/ScreenRecorder {
 	public abstract fun setCurrentScreen (Ljava/lang/String;)V
+	public abstract fun startScreenLoad (Ljava/lang/String;)Lco/elastic/otel/android/features/screen/ScreenLoad;
 }
 
 public abstract interface class co/elastic/otel/android/features/session/Session {

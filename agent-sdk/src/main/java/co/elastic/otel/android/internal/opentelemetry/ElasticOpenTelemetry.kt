@@ -19,6 +19,8 @@
 package co.elastic.otel.android.internal.opentelemetry
 
 import android.os.Build
+import co.elastic.otel.android.internal.features.screen.DefaultScreenRecorder
+import co.elastic.otel.android.internal.features.screen.ScreenParentingOpenTelemetry
 import co.elastic.otel.android.BuildConfig
 import co.elastic.otel.android.exporters.ExporterProvider
 import co.elastic.otel.android.features.session.SessionProvider
@@ -67,6 +69,9 @@ class ElasticOpenTelemetry private constructor(
     val deploymentEnvironment: String?,
     val clock: Clock
 ) {
+
+    internal val screenRecorder = DefaultScreenRecorder(sdk, clock)
+    internal val api = ScreenParentingOpenTelemetry(sdk)
 
     internal class Builder {
         private var serviceName: String = "unknown"

@@ -24,7 +24,10 @@ import co.elastic.otel.android.features.session.Session
  * This class is internal and is hence not for public use. Its APIs are unstable and can change at
  * any time.
  */
-internal data class DefaultSession(private val id: String) : Session {
+internal data class DefaultSession(
+    private val id: String,
+    internal val previousId: String? = null
+) : Session {
 
     override fun getId(): String {
         return id

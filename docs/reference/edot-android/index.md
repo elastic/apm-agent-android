@@ -88,6 +88,8 @@ A session groups telemetry data within a time frame when your application is act
 
 A session is created when no previous session exists or when the previous one has expired. Sessions expire after 30 minutes of inactivity. If there's constant activity on an app, the session will live up to a maximum of 4 hours.
 
+{applies_to}`edot_android: ga 1.12.0` When a new session starts, EDOT Android sends a `session.start` log event with the new `session.id`. When the new session follows an earlier one, the event and every span and log in the new session also carry the earlier session's ID as `session.previous_id`, so you can connect consecutive sessions from the same installation.
+
 ### Dynamic configuration [dynamic-configuration]
 
 EDOT Android allows you to modify some values after its initialization has finished. Refer to [configuration](configuration.md).

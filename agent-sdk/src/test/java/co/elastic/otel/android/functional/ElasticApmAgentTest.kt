@@ -41,6 +41,7 @@ import io.opentelemetry.api.common.AttributeKey
 import io.opentelemetry.api.common.Attributes
 import io.opentelemetry.sdk.common.CompletableResultCode
 import io.opentelemetry.sdk.testing.assertj.OpenTelemetryAssertions.assertThat
+import io.opentelemetry.semconv.incubating.SessionIncubatingEvents
 import java.time.Duration
 import java.util.Optional
 import java.util.concurrent.TimeUnit
@@ -157,6 +158,9 @@ class ElasticApmAgentTest {
             centralConfigRequest.headers.getHeader("Extra-header").isPresent
         ).isFalse()
 
+        agent.getSessionManager().getSession()
+        assertThat(wireMockRule.takeRequest().url).isEqualTo("/v1/logs")
+
         // OTel requests
         sendSpan()
         val tracesRequest = wireMockRule.takeRequest()
@@ -212,6 +216,8 @@ class ElasticApmAgentTest {
         ).isEqualTo("ApiKey $apiKey")
 
         wireMockRule.stubAllHttpResponses { withStatus(500) }
+        agent.getSessionManager().getSession()
+        assertThat(wireMockRule.takeRequest().url).isEqualTo("/first/v1/logs")
         sendSpan()
         val tracesRequest = wireMockRule.takeRequest()
         assertThat(tracesRequest.url).isEqualTo("/first/v1/traces")
@@ -332,7 +338,7 @@ class ElasticApmAgentTest {
         awaitForNonEmptyInMemorySignals()
 
         assertThat(inMemoryExporters.getFinishedSpans()).hasSize(1)
-        assertThat(inMemoryExporters.getFinishedLogRecords()).hasSize(1)
+        assertThat(getApplicationLogs()).hasSize(1)
         assertThat(inMemoryExporters.getFinishedMetrics()).hasSize(1)
 
         // Next: Config with recording set to false
@@ -409,7 +415,7 @@ class ElasticApmAgentTest {
         awaitForNonEmptyInMemorySignals()
 
         assertThat(inMemoryExporters.getFinishedSpans()).hasSize(1)
-        assertThat(inMemoryExporters.getFinishedLogRecords()).hasSize(1)
+        assertThat(getApplicationLogs()).hasSize(1)
         assertThat(inMemoryExporters.getFinishedMetrics()).hasSize(1)
 
         // Verify invalid config
@@ -438,7 +444,7 @@ class ElasticApmAgentTest {
         awaitForNonEmptyInMemorySignals()
 
         assertThat(inMemoryExporters.getFinishedSpans()).hasSize(1)
-        assertThat(inMemoryExporters.getFinishedLogRecords()).hasSize(1)
+        assertThat(getApplicationLogs()).hasSize(1)
         assertThat(inMemoryExporters.getFinishedMetrics()).hasSize(1)
 
         // Validate properly closed connection
@@ -551,7 +557,7 @@ class ElasticApmAgentTest {
         awaitForNonEmptyInMemorySignals()
 
         assertThat(inMemoryExporters.getFinishedSpans()).hasSize(1)
-        assertThat(inMemoryExporters.getFinishedLogRecords()).hasSize(1)
+        assertThat(getApplicationLogs()).hasSize(1)
         assertThat(inMemoryExporters.getFinishedMetrics()).hasSize(1)
 
         // Next: Sample rate: 0.0 and recording true, before evaluating sample rate.
@@ -583,7 +589,7 @@ class ElasticApmAgentTest {
         awaitForNonEmptyInMemorySignals()
 
         assertThat(inMemoryExporters.getFinishedSpans()).hasSize(1)
-        assertThat(inMemoryExporters.getFinishedLogRecords()).hasSize(1)
+        assertThat(getApplicationLogs()).hasSize(1)
         assertThat(inMemoryExporters.getFinishedMetrics()).hasSize(1)
 
         // Force refresh session to trigger sampling rate evaluation
@@ -638,7 +644,7 @@ class ElasticApmAgentTest {
         awaitForNonEmptyInMemorySignals()
 
         assertThat(inMemoryExporters.getFinishedSpans()).hasSize(1)
-        assertThat(inMemoryExporters.getFinishedLogRecords()).hasSize(1)
+        assertThat(getApplicationLogs()).hasSize(1)
         assertThat(inMemoryExporters.getFinishedMetrics()).hasSize(1)
 
         // Next: Setting sample rate during initialization without central config
@@ -727,7 +733,7 @@ class ElasticApmAgentTest {
 
         // These values reflect the central config.
         assertThat(inMemoryExporters.getFinishedSpans()).hasSize(1)
-        assertThat(inMemoryExporters.getFinishedLogRecords()).hasSize(1)
+        assertThat(getApplicationLogs()).hasSize(1)
         assertThat(inMemoryExporters.getFinishedMetrics()).hasSize(1)
 
         // When central config doesn't provide a sample rate value, check that the behaviour
@@ -950,12 +956,12 @@ class ElasticApmAgentTest {
         try {
             await.atMost(Duration.ofSeconds(maxSecondsToWait.toLong())).until {
                 inMemoryExporters.getFinishedSpans().isNotEmpty()
-                        && inMemoryExporters.getFinishedLogRecords().isNotEmpty()
+                        && getApplicationLogs().isNotEmpty()
                         && inMemoryExporters.getFinishedMetrics().isNotEmpty()
             }
         } catch (e: ConditionTimeoutException) {
             println("Spans size: ${inMemoryExporters.getFinishedSpans().size}")
-            println("Logs size: ${inMemoryExporters.getFinishedLogRecords().size}")
+            println("Logs size: ${getApplicationLogs().size}")
             println("Metrics size: ${inMemoryExporters.getFinishedMetrics().size}")
             throw e
         }
@@ -1013,4 +1019,7 @@ class ElasticApmAgentTest {
         val recording: Boolean = true,
         val sessionSampleRate: Double? = null
     )
+
+    private fun getApplicationLogs() = inMemoryExporters.getFinishedLogRecords()
+        .filter { it.eventName != SessionIncubatingEvents.SESSION_START }
 }

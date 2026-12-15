@@ -45,9 +45,9 @@ import org.robolectric.annotation.GraphicsMode
 import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [23])
+@Config(sdk = [24])
 @GraphicsMode(GraphicsMode.Mode.LEGACY)
-class Api23ScreenTrackingTest {
+class ActivityWindowScreenTrackingTest {
     private lateinit var agent: ElasticApmAgent
     private val exporters = InMemoryExporterProvider()
 
@@ -74,6 +74,7 @@ class Api23ScreenTrackingTest {
         var featureAccepted = false
         var draws = 0
         override fun onCreate(savedInstanceState: Bundle?) {
+            setTheme(android.R.style.Theme)
             super.onCreate(savedInstanceState)
             decorWasAbsent = window.peekDecorView() == null
             featureAccepted = requestWindowFeature(Window.FEATURE_NO_TITLE)
@@ -87,12 +88,15 @@ class Api23ScreenTrackingTest {
     }
 
     @Test
-    fun `API 23 default tracking preserves window features and ends at first draw after attachment`() {
-        assertThat(RuntimeEnvironment.getApiLevel()).isEqualTo(23)
+    fun `API 24 default tracking preserves window features and ends at first draw after attachment`() {
+        assertThat(RuntimeEnvironment.getApiLevel()).isEqualTo(24)
         val activity = Robolectric.buildActivity(WindowFeatureActivity::class.java).create()
         assertThat(activity.get().decorWasAbsent).isTrue()
         assertThat(activity.get().featureAccepted).isTrue()
         assertThat(activity.get().window.hasFeature(Window.FEATURE_NO_TITLE)).isTrue()
+        assertThat(activity.get().findViewById<View>(android.R.id.title))
+            .describedAs("the inflated window honors FEATURE_NO_TITLE")
+            .isNull()
         assertThat(exporters.getFinishedSpans()).isEmpty()
         val decor = activity.get().window.peekDecorView()!!
         assertThat(decor.isAttachedToWindow).isFalse()
@@ -101,7 +105,7 @@ class Api23ScreenTrackingTest {
         activity.visible()
         assertThat(decor.isAttachedToWindow).isTrue()
         // Legacy graphics skips draw traversal. Dispatch on the attached platform observer,
-        // after its API 23 merge, then draw before draining the after-draw work.
+        // after its API 24 merge, then draw before draining the after-draw work.
         decor.viewTreeObserver.dispatchOnDraw()
         decor.draw(Canvas())
         assertThat(exporters.getFinishedSpans()).isEmpty()

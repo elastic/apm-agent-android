@@ -21,11 +21,11 @@ EDOT Android can automatically generate telemetry on your behalf. This allows yo
 
 ## Installation [supported-instrumentations-installation]
 
-All automatic instrumentations are optional and aren't bundled with the Android agent. You need to install the instrumentations you want to use. Specific targets are supported for automatic instrumentation, each with its own Gradle plugin for installation. 
+Optional automatic instrumentations use a Gradle plugin for each supported target.
 
-To install a supported automatic instrumentation, follow these steps:
+To install an optional instrumentation, follow these steps:
 
-1. Choose a [supported instrumentation](#supported-instrumentations).
+1. Choose an optional [supported instrumentation](#supported-instrumentations).
 2. Add its Gradle plugin to your project in the same location where the [agent](getting-started.md#gradle-setup) is added.
 3. [Initialize EDOT Android](getting-started.md#agent-setup) the same way you would without using automatic instrumentation.
 
@@ -78,6 +78,13 @@ Turning off bytecode instrumentation might affect the ability of some [automatic
 ## Supported instrumentations [supported-instrumentations]
 
 The following automatic instrumentations are supported.
+
+### Screen tracking
+```{applies_to}
+edot_android: ga 1.12.0
+```
+
+Activity screen tracking is bundled with the agent and enabled by default. See [Screen tracking](configuration.md#screen-tracking) to customize screen names and detection or report screens from your application.
 
 ### OkHttp
 

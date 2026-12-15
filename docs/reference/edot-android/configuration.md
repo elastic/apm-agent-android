@@ -135,7 +135,7 @@ edot_android: ga 1.12.0
 
 EDOT Android tracks Activities as screens by default, using each Activity's simple class name. It adds the current screen as `app.screen.name` to spans and log records, including crash records. Returning to an Activity makes it current again. Spans keep the name they had when they started; log records use the name at emission.
 
-Creating or recreating an Activity starts an `elastic.app.screen.load` span, which ends after its first drawn frame. Spans started while the load is open join its trace when their parent context has no valid span. Starting another load, destroying the Activity, or closing the agent also ends an open load. Returning to an existing Activity updates the current screen without starting a load.
+Creating or recreating an Activity starts an `elastic.app.screen.load` span, which ends after its first drawn frame. Spans started while the load is open join its trace when their parent context has no valid span. An explicit `setNoParent()` call starts a new root trace. Starting another load, destroying the Activity, or closing the agent also ends an open load. Returning to an existing Activity updates the current screen without starting a load.
 
 To rename screens or exclude container Activities, provide a resolver. EDOT calls it once per created Activity; return `null` to exclude that Activity.
 
@@ -169,7 +169,7 @@ val load = recorder.startScreenLoad("Checkout")
 load.end()
 ```
 
-Keep the handle returned by `startScreenLoad` and call `end()` when the screen has drawn. Repeated calls to `end()` have no effect. Use `setCurrentScreen` when you want to update the name without measuring a load.
+Keep the handle returned by `startScreenLoad` and call `end()` when the screen has drawn. Repeated calls to `end()` have no effect. Use `setCurrentScreen` when you want to update the name without measuring a load. Recorder calls after `agent.close()` have no effect.
 
 For Compose navigation, observe your `NavController` from a composable to use each destination's route as its screen name:
 

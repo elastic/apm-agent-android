@@ -58,3 +58,42 @@ dependencies {
     testImplementation(libs.robolectric)
     testImplementation(libs.awaitility)
 }
+// Robolectric 4.18 removed API 23. Its regression runs on 4.17 in isolation;
+// the rest of the suite uses the catalog version, including native-graphics tests.
+afterEvaluate {
+    val mainTest = tasks.named<Test>("testDebugUnitTest")
+    mainTest.configure { exclude("**/Api23ScreenTrackingTest*") }
+    val mainRuntime = configurations.getByName("debugUnitTestRuntimeClasspath")
+    val api23Runtime = configurations.create("api23UnitTestRuntimeClasspath") {
+        isCanBeConsumed = false
+        extendsFrom(mainRuntime)
+        resolutionStrategy.eachDependency {
+            if (requested.group == "org.robolectric" && requested.version?.startsWith("4.") == true) {
+                useVersion("4.17")
+                because("API 23 screen tracking must run on a supported Robolectric runtime")
+            }
+        }
+    }
+    fun <T : Any> copyAttribute(key: Attribute<T>) {
+        mainRuntime.attributes.getAttribute(key)?.let { api23Runtime.attributes.attribute(key, it) }
+    }
+    mainRuntime.attributes.keySet().forEach { copyAttribute(it) }
+    fun robolectricJars(configuration: Configuration) = configuration.incoming.artifactView {
+        componentFilter { id ->
+            id is org.gradle.api.artifacts.component.ModuleComponentIdentifier &&
+                id.group == "org.robolectric" && id.version.startsWith("4.")
+        }
+    }.files
+    val api23Test = tasks.register<Test>("testApi23") {
+        group = "verification"
+        description = "Tests screen tracking on the minimum supported Android API."
+        val main = mainTest.get()
+        testClassesDirs = main.testClassesDirs
+        classpath = (main.classpath - robolectricJars(mainRuntime)) + robolectricJars(api23Runtime)
+        systemProperties(main.systemProperties)
+        jvmArgs(main.jvmArgs ?: emptyList<String>())
+        maxHeapSize = main.maxHeapSize
+        filter { includeTestsMatching("*.Api23ScreenTrackingTest") }
+    }
+    tasks.named("check") { dependsOn(api23Test) }
+}

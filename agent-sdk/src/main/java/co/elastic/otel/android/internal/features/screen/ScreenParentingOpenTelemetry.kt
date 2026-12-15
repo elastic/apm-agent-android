@@ -32,13 +32,13 @@ import java.util.concurrent.TimeUnit
  */
 internal class ScreenParentingOpenTelemetry(private val delegate: OpenTelemetry) : OpenTelemetry {
     private val provider = object : TracerProvider {
-        override fun get(name: String): Tracer = wrap(delegate.tracerProvider.get(name))
-        override fun get(name: String, version: String): Tracer = wrap(delegate.tracerProvider.get(name, version))
-        override fun tracerBuilder(name: String): TracerBuilder {
+        override fun get(name: String?): Tracer = wrap(delegate.tracerProvider.get(name))
+        override fun get(name: String?, version: String?): Tracer = wrap(delegate.tracerProvider.get(name, version))
+        override fun tracerBuilder(name: String?): TracerBuilder {
             val builder = delegate.tracerProvider.tracerBuilder(name)
             return object : TracerBuilder {
-                override fun setSchemaUrl(url: String): TracerBuilder = apply { builder.setSchemaUrl(url) }
-                override fun setInstrumentationVersion(version: String): TracerBuilder = apply { builder.setInstrumentationVersion(version) }
+                override fun setSchemaUrl(url: String?): TracerBuilder = apply { builder.setSchemaUrl(url) }
+                override fun setInstrumentationVersion(version: String?): TracerBuilder = apply { builder.setInstrumentationVersion(version) }
                 override fun build(): Tracer = wrap(builder.build())
             }
         }
@@ -50,24 +50,31 @@ internal class ScreenParentingOpenTelemetry(private val delegate: OpenTelemetry)
 
     private fun wrap(tracer: Tracer): Tracer = object : Tracer {
         override fun isEnabled(): Boolean = tracer.isEnabled
-        override fun spanBuilder(name: String): SpanBuilder = ParentingSpanBuilder(tracer.spanBuilder(name))
+        override fun spanBuilder(name: String?): SpanBuilder = ParentingSpanBuilder(tracer.spanBuilder(name))
     }
 
     private class ParentingSpanBuilder(private val delegate: SpanBuilder) : SpanBuilder {
         private var parent: Context? = null
-        override fun setParent(context: Context): SpanBuilder = apply { parent = context }
-        override fun setNoParent(): SpanBuilder = apply { parent = Context.root() }
-        override fun startSpan(): Span = delegate.setParent(CurrentScreen.parent(parent ?: Context.current())).startSpan()
-        override fun addLink(context: SpanContext): SpanBuilder = apply { delegate.addLink(context) }
-        override fun addLink(context: SpanContext, attributes: Attributes): SpanBuilder = apply { delegate.addLink(context, attributes) }
-        override fun setAttribute(key: String, value: String?): SpanBuilder = apply { delegate.setAttribute(key, value) }
-        override fun setAttribute(key: String, value: Long): SpanBuilder = apply { delegate.setAttribute(key, value) }
-        override fun setAttribute(key: String, value: Double): SpanBuilder = apply { delegate.setAttribute(key, value) }
-        override fun setAttribute(key: String, value: Boolean): SpanBuilder = apply { delegate.setAttribute(key, value) }
-        override fun <T : Any> setAttribute(key: AttributeKey<T>, value: T?): SpanBuilder = apply { delegate.setAttribute(key, value) }
-        override fun setAllAttributes(attributes: Attributes): SpanBuilder = apply { delegate.setAllAttributes(attributes) }
-        override fun setSpanKind(kind: SpanKind): SpanBuilder = apply { delegate.setSpanKind(kind) }
-        override fun setStartTimestamp(time: Long, unit: TimeUnit): SpanBuilder = apply { delegate.setStartTimestamp(time, unit) }
-        override fun setStartTimestamp(time: Instant): SpanBuilder = apply { delegate.setStartTimestamp(time) }
+        private var noParent = false
+        override fun setParent(context: Context?): SpanBuilder = apply {
+            if (context != null) {
+                parent = context
+                noParent = false
+            }
+        }
+        override fun setNoParent(): SpanBuilder = apply { noParent = true }
+        override fun startSpan(): Span = if (noParent) delegate.setNoParent().startSpan()
+            else delegate.setParent(CurrentScreen.parent(parent ?: Context.current())).startSpan()
+        override fun addLink(context: SpanContext?): SpanBuilder = apply { delegate.addLink(context) }
+        override fun addLink(context: SpanContext?, attributes: Attributes?): SpanBuilder = apply { delegate.addLink(context, attributes) }
+        override fun setAttribute(key: String?, value: String?): SpanBuilder = apply { delegate.setAttribute(key, value) }
+        override fun setAttribute(key: String?, value: Long): SpanBuilder = apply { delegate.setAttribute(key, value) }
+        override fun setAttribute(key: String?, value: Double): SpanBuilder = apply { delegate.setAttribute(key, value) }
+        override fun setAttribute(key: String?, value: Boolean): SpanBuilder = apply { delegate.setAttribute(key, value) }
+        override fun <T : Any> setAttribute(key: AttributeKey<T>?, value: T?): SpanBuilder = apply { delegate.setAttribute(key, value) }
+        override fun setAllAttributes(attributes: Attributes?): SpanBuilder = apply { delegate.setAllAttributes(attributes) }
+        override fun setSpanKind(kind: SpanKind?): SpanBuilder = apply { delegate.setSpanKind(kind) }
+        override fun setStartTimestamp(time: Long, unit: TimeUnit?): SpanBuilder = apply { delegate.setStartTimestamp(time, unit) }
+        override fun setStartTimestamp(time: Instant?): SpanBuilder = apply { delegate.setStartTimestamp(time) }
     }
 }

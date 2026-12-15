@@ -19,6 +19,7 @@
 package co.elastic.otel.android.functional
 
 import android.app.Activity
+import android.view.Window
 import android.os.Bundle
 import android.os.Looper
 import android.graphics.Canvas
@@ -72,11 +73,14 @@ class ScreenTrackingTest {
         buildAgent()
     }
 
-    private fun buildAgent(strategy: ScreenTrackingStrategy? = ActivityScreenTrackingStrategy(RuntimeEnvironment.getApplication())) {
+    private fun buildAgent(strategy: ScreenTrackingStrategy?) {
+        buildAgent { setScreenTrackingStrategy(strategy) }
+    }
+
+    private fun buildAgent(configure: ElasticApmAgent.Builder.() -> Unit = {}) {
         exporters.reset()
         agent = ElasticApmAgent.builder(RuntimeEnvironment.getApplication())
             .setExportUrl("http://localhost:4318")
-            .setScreenTrackingStrategy(strategy)
             .setDiskBufferingConfiguration(DiskBufferingConfiguration.disabled())
             .addSpanExporterInterceptor { exporter ->
                 object : SpanExporter by exporter {
@@ -100,7 +104,7 @@ class ScreenTrackingTest {
             .apply {
                 internalExporterProviderInterceptor = co.elastic.otel.android.interceptor.Interceptor { exporters }
                 internalSntpClient = DummySntpClient()
-            }.build()
+            }.apply(configure).build()
         await().atMost(5, TimeUnit.SECONDS).until {
             agent.getExporterGateManager().allGatesAreOpen()
         }
@@ -180,13 +184,15 @@ class ScreenTrackingTest {
 
         val spans = exportedSpans.associateBy { it.name }
         val loadSpan = spans.getValue("elastic.app.screen.load")
-        for (name in listOf("background", "with-key", "no-parent")) {
+        for (name in listOf("background", "with-key")) {
             assertThat(spans.getValue(name).parentSpanId).isEqualTo(loadSpan.spanId)
             assertThat(spans.getValue(name).traceId).isEqualTo(loadSpan.traceId)
         }
         assertThat(spans.getValue("with-key").attributes.get(AttributeKey.stringKey("test.context"))).isEqualTo("kept")
         assertThat(spans.getValue("explicit-child").parentSpanId).isEqualTo(explicitParent.spanContext.spanId)
         assertThat(spans.getValue("after").parentSpanContext.isValid).isFalse()
+        assertThat(spans.getValue("no-parent").parentSpanContext.isValid).isFalse()
+        assertThat(spans.getValue("no-parent").traceId).isNotEqualTo(loadSpan.traceId)
     }
 
     private fun emitLog() {
@@ -201,12 +207,22 @@ class ScreenTrackingTest {
         var draws = 0
         override fun onCreate(savedInstanceState: Bundle?) {
             super.onCreate(savedInstanceState)
+            configureWindow()
             setContentView(object : View(this) {
                 override fun onDraw(canvas: Canvas) {
                     draws++
                     super.onDraw(canvas)
                 }
             })
+        }
+        protected open fun configureWindow() {}
+    }
+    class WindowFeatureActivity : HomeActivity() {
+        var decorWasAbsent = false
+        var featureAccepted = false
+        override fun configureWindow() {
+            decorWasAbsent = window.peekDecorView() == null
+            featureAccepted = requestWindowFeature(Window.FEATURE_NO_TITLE)
         }
     }
     class DetailsActivity : HomeActivity()
@@ -322,6 +338,96 @@ class ScreenTrackingTest {
         agent.close()
         agent.close()
         assertThat(closes).isEqualTo(1)
+    }
+
+    @Test
+    fun `explicit root and parent selections obey the last nonnull selection`() {
+        val tracer = agent.getOpenTelemetry().getTracer("screen-test")
+        val explicit = tracer.spanBuilder("explicit").startSpan()
+        val load = agent.getScreenRecorder().startScreenLoad("Home")
+        tracer.spanBuilder("root-after-parent").setParent(Context.root().with(explicit)).setNoParent().startSpan().end()
+        tracer.spanBuilder("parent-after-root").setNoParent().setParent(Context.root().with(explicit)).startSpan().end()
+        tracer.spanBuilder("orphan-after-root").setNoParent().setParent(Context.root().with(contextKey, "kept")).startSpan().end()
+        tracer.spanBuilder("root-after-null").setNoParent().setParent(null).startSpan().end()
+        tracer.spanBuilder("parent-after-null").setParent(Context.root().with(explicit)).setParent(null).startSpan().end()
+        load.end()
+        explicit.end()
+        val spans = exportedSpans.associateBy { it.name }
+        for (name in listOf("root-after-parent", "root-after-null")) {
+            assertThat(spans.getValue(name).parentSpanContext.isValid).isFalse()
+        }
+        for (name in listOf("parent-after-root", "parent-after-null")) {
+            assertThat(spans.getValue(name).parentSpanId).isEqualTo(explicit.spanContext.spanId)
+        }
+        assertThat(spans.getValue("orphan-after-root").parentSpanId).isEqualTo(spans.getValue("elastic.app.screen.load").spanId)
+        assertThat(spans.getValue("orphan-after-root").attributes.get(AttributeKey.stringKey("test.context"))).isEqualTo("kept")
+    }
+
+    @Test
+    fun `Java callers retain nullable SDK arguments through the wrapper`() {
+        val load = agent.getScreenRecorder().startScreenLoad("Home")
+        JavaScreenParentingCalls.emitWithNulls(agent.getOpenTelemetry())
+        load.end()
+        val spans = exportedSpans.associateBy { it.name }
+        val span = spans.getValue("java-null-span")
+        assertThat(span.parentSpanId).isEqualTo(spans.getValue("elastic.app.screen.load").spanId)
+        assertThat(span.attributes.get(AttributeKey.stringKey("valid"))).isEqualTo("kept")
+        assertThat(span.attributes.get(screenName)).isEqualTo("Home")
+        assertThat(spans.getValue("java-null-root").parentSpanContext.isValid).isFalse()
+    }
+
+    @Test
+    fun `closed recorder cannot change screens or loads across agent restart`() {
+        val stale = agent.getScreenRecorder()
+        agent.close()
+        stale.setCurrentScreen("Stale")
+        val ignoredBeforeRestart = stale.startScreenLoad("Stale load")
+        ignoredBeforeRestart.end()
+        buildAgent()
+        emitLog()
+        stale.setCurrentScreen("Still stale")
+        val ignoredAfterRestart = stale.startScreenLoad("Still stale load")
+        val tracer = agent.getOpenTelemetry().getTracer("screen-test")
+        tracer.spanBuilder("fresh").startSpan().end()
+        emitLog()
+        agent.getScreenRecorder().setCurrentScreen("Fresh")
+        stale.setCurrentScreen("Stale again")
+        emitLog()
+        ignoredAfterRestart.end()
+        assertThat(exportedSpans.map { it.name }).containsExactly("fresh")
+        assertThat(exportedSpans.single().attributes.get(screenName)).isNull()
+        assertThat(exportedSpans.single().parentSpanContext.isValid).isFalse()
+        assertThat(exporters.getFinishedLogRecords().map { it.attributes.get(screenName) }).containsExactly(null, null, "Fresh")
+    }
+
+    @Test
+    fun `newest SDK window features survive onCreate and load ends on first draw`() {
+        assertWindowFeatureAndFirstDraw()
+    }
+
+    private fun assertWindowFeatureAndFirstDraw() {
+        val activity = Robolectric.buildActivity(WindowFeatureActivity::class.java).create()
+        assertThat(activity.get().decorWasAbsent).isTrue()
+        assertThat(activity.get().featureAccepted).isTrue()
+        assertThat(activity.get().window.hasFeature(Window.FEATURE_NO_TITLE)).isTrue()
+        assertThat(exportedSpans).isEmpty()
+        val decor = activity.get().window.peekDecorView()!!
+        assertThat(decor.isAttachedToWindow).isFalse()
+        activity.start().resume()
+        assertThat(exportedSpans).isEmpty()
+        activity.visible()
+        assertThat(decor.isAttachedToWindow).isTrue()
+        drawFrames()
+        assertThat(activity.get().draws).isGreaterThan(0)
+        assertThat(exportedSpans).hasSize(1)
+        assertThat(exportedSpans.single().name).isEqualTo("elastic.app.screen.load")
+        assertThat(exportedSpans.single().attributes.get(screenName)).isEqualTo("WindowFeatureActivity")
+        emitLog()
+        assertThat(exporters.getFinishedLogRecords().last().attributes.get(screenName)).isEqualTo("WindowFeatureActivity")
+        agent.getOpenTelemetry().getTracer("screen-test").spanBuilder("after-draw").startSpan().end()
+        assertThat(exportedSpans.last().parentSpanContext.isValid).isFalse()
+        activity.pause().stop().destroy()
+        assertThat(exportedSpans).hasSize(2)
     }
 
 }

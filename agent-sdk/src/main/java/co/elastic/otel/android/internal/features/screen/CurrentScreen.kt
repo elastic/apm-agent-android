@@ -27,6 +27,7 @@ import io.opentelemetry.sdk.common.Clock
 import io.opentelemetry.semconv.incubating.AppIncubatingAttributes.APP_SCREEN_NAME
 import java.io.Closeable
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * This class is internal and is hence not for public use. Its APIs are unstable and can change at
@@ -39,17 +40,21 @@ internal object CurrentScreen {
     val name: String? get() = state.name
 
     fun set(name: String, owner: DefaultScreenRecorder) {
-        synchronized(lock) { state = state.copy(name = name, owner = owner) }
+        synchronized(lock) {
+            if (!owner.closed.get()) state = state.copy(name = name, owner = owner)
+        }
     }
 
-    fun start(name: String, owner: DefaultScreenRecorder, clock: Clock): Load {
+    fun start(name: String, owner: DefaultScreenRecorder, clock: Clock): Load? {
         val load: Load
         val completion: Completion?
         // Only memory transitions belong under this lock. Span callbacks and export run outside it.
         synchronized(lock) {
-            val now = maxOf(clock.now(), state.load?.startedAt ?: Long.MIN_VALUE)
-            load = Load(owner, clock, now)
-            completion = state.load?.finish(now)
+            if (owner.closed.get()) return null
+            val nowNanos = clock.nanoTime()
+            val now = maxOf(clock.now(), state.load?.timeAt(nowNanos) ?: Long.MIN_VALUE)
+            load = Load(owner, clock, now, nowNanos)
+            completion = state.load?.finish(nowNanos)
             state = State(name, load, owner)
         }
         completion?.complete()
@@ -64,8 +69,9 @@ internal object CurrentScreen {
     fun close(owner: DefaultScreenRecorder) {
         val completion: Completion?
         synchronized(lock) {
+            if (!owner.closed.compareAndSet(false, true)) return
             val load = state.load?.takeIf { it.owner === owner }
-            completion = load?.finish(load.clock.now())
+            completion = load?.finish(load.clock.nanoTime())
             state = State(
                 if (state.owner === owner) null else state.name,
                 if (load != null) null else state.load,
@@ -82,7 +88,8 @@ internal object CurrentScreen {
     internal class Load(
         val owner: DefaultScreenRecorder,
         val clock: Clock,
-        val startedAt: Long
+        val startedAt: Long,
+        private val startedAtNano: Long
     ) : ScreenLoad {
         private sealed interface Status {
             object Pending : Status
@@ -102,10 +109,12 @@ internal object CurrentScreen {
             completion?.complete()
         }
 
-        private fun finishLocked(time: Long): Completion? {
+        fun timeAt(nanoTime: Long): Long = startedAt + maxOf(0L, nanoTime - startedAtNano)
+
+        private fun finishLocked(nanoTime: Long): Completion? {
             val previous = status
             if (previous is Status.Ended) return null
-            val end = maxOf(startedAt, time)
+            val end = timeAt(nanoTime)
             status = Status.Ended(end)
             return (previous as? Status.Recording)?.let { Completion(it.span, end) }
         }
@@ -114,7 +123,7 @@ internal object CurrentScreen {
 
         override fun end() {
             val completion = synchronized(lock) {
-                val result = finishLocked(clock.now())
+                val result = finishLocked(clock.nanoTime())
                 if (state.load === this) state = state.copy(load = null)
                 result
             }
@@ -127,10 +136,12 @@ internal class DefaultScreenRecorder(
     private val openTelemetry: OpenTelemetry,
     private val clock: Clock
 ) : ScreenRecorder, Closeable {
+    internal val closed = AtomicBoolean(false)
+
     override fun setCurrentScreen(name: String) { CurrentScreen.set(name, this) }
 
     override fun startScreenLoad(name: String): ScreenLoad {
-        val load = CurrentScreen.start(name, this, clock)
+        val load = CurrentScreen.start(name, this, clock) ?: return NOOP_LOAD
         val span = openTelemetry.getTracer("co.elastic.otel.android.screen")
             .spanBuilder("elastic.app.screen.load")
             .setAttribute(APP_SCREEN_NAME, name)
@@ -142,4 +153,8 @@ internal class DefaultScreenRecorder(
     }
 
     override fun close() { CurrentScreen.close(this) }
+
+    private companion object {
+        val NOOP_LOAD = object : ScreenLoad { override fun end() {} }
+    }
 }

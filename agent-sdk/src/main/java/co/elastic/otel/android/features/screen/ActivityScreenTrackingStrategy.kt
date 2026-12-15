@@ -23,7 +23,9 @@ import android.app.Application
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.Choreographer
 import android.view.View
+import android.view.Window
 import android.view.ViewTreeObserver
 import java.io.Closeable
 import java.util.IdentityHashMap
@@ -53,14 +55,15 @@ class ActivityScreenTrackingStrategy @JvmOverloads constructor(
         override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
             if (closed.get()) return
             val name = resolver.resolve(activity) ?: return
-            val entry = Entry(name, recorder.startScreenLoad(name), activity.window.decorView)
-            entries[activity] = entry
-            entry.view.viewTreeObserver.addOnDrawListener(entry)
+            entries[activity] = Entry(name, recorder.startScreenLoad(name))
         }
 
         override fun onActivityResumed(activity: Activity) {
             if (closed.get()) return
-            entries[activity]?.let { recorder.setCurrentScreen(it.name) }
+            entries[activity]?.let {
+                recorder.setCurrentScreen(it.name)
+                it.observe(activity.window)
+            }
         }
 
         override fun onActivityDestroyed(activity: Activity) {
@@ -80,27 +83,75 @@ class ActivityScreenTrackingStrategy @JvmOverloads constructor(
 
         private inner class Entry(
             val name: String,
-            private val load: ScreenLoad,
-            val view: View
-        ) : ViewTreeObserver.OnDrawListener {
+            private val load: ScreenLoad
+        ) : ViewTreeObserver.OnDrawListener, View.OnAttachStateChangeListener {
+            private var view: View? = null
+            private var observer: ViewTreeObserver? = null
+            private var frameCallback: Choreographer.FrameCallback? = null
             private var drawn = false
+            private var finished = false
             private val afterDraw = Runnable { finish() }
 
+            fun observe(window: Window) {
+                if (finished || view != null) return
+                // peekDecorView preserves the application's window-feature and theme setup.
+                val decor = window.peekDecorView()
+                if (decor != null) {
+                    cancelFrameCallback()
+                    view = decor
+                    decor.addOnAttachStateChangeListener(this)
+                    if (decor.isAttachedToWindow) onViewAttachedToWindow(decor)
+                } else if (frameCallback == null) {
+                    // The framework creates an empty Activity's decor when it adds its window.
+                    // Frame callbacks run before traversal, so detection still precedes first draw.
+                    frameCallback = Choreographer.FrameCallback {
+                        frameCallback = null
+                        if (!closed.get() && window.peekDecorView() != null) observe(window)
+                    }.also { Choreographer.getInstance().postFrameCallback(it) }
+                }
+            }
+
+            override fun onViewAttachedToWindow(view: View) {
+                if (finished || closed.get()) return
+                observer = view.viewTreeObserver.also { it.addOnDrawListener(this) }
+            }
+
+            override fun onViewDetachedFromWindow(view: View) {
+                removeDrawListener()
+            }
+
+            private fun removeDrawListener() {
+                observer?.takeIf { it.isAlive }?.removeOnDrawListener(this)
+                observer = null
+            }
+
+            private fun cancelFrameCallback() {
+                frameCallback?.let { Choreographer.getInstance().removeFrameCallback(it) }
+                frameCallback = null
+            }
+
             override fun onDraw() {
-                if (drawn || closed.get()) return
+                if (finished || drawn || closed.get()) return
                 drawn = true
                 // Run after traversal; listeners cannot be removed during onDraw dispatch.
                 main.post(afterDraw)
             }
 
             fun finish() {
+                if (finished) return
+                finished = true
                 main.removeCallbacks(afterDraw)
-                if (view.viewTreeObserver.isAlive) view.viewTreeObserver.removeOnDrawListener(this)
+                cancelFrameCallback()
+                view?.removeOnAttachStateChangeListener(this)
+                view = null
+                removeDrawListener()
                 load.end()
             }
         }
 
-        override fun onActivityStarted(activity: Activity) {}
+        override fun onActivityStarted(activity: Activity) {
+            if (!closed.get()) entries[activity]?.observe(activity.window)
+        }
         override fun onActivityPaused(activity: Activity) {}
         override fun onActivityStopped(activity: Activity) {}
         override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}

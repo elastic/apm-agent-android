@@ -133,45 +133,55 @@ class MyApp : android.app.Application {
 edot_android: ga 1.12.0
 ```
 
-EDOT Android tracks Activities as screens by default, using each Activity's simple class name. It adds the current screen as `app.screen.name` to spans and log records, including crash records. Returning to an Activity makes it current again. Spans keep the name they had when they started; log records use the name at emission.
+EDOT Android adds the current screen name as the `app.screen.name` attribute to spans and log records, including crash records. A span keeps the screen name from when it started; a log record uses the name current when it's emitted.
 
-Creating or recreating an Activity starts an `elastic.app.screen.load` span, which ends after its first drawn frame. Spans started while the load is open join its trace when their parent context has no valid span. An explicit `setNoParent()` call starts a new root trace. Starting another load, destroying the Activity, or closing the agent also ends an open load. Returning to an existing Activity updates the current screen without starting a load.
+By default, each Activity is a screen named after its simple class name. Creating or recreating an Activity starts an `elastic.app.screen.load` span that ends after the Activity draws its first frame. An open load also ends when another load starts, when its Activity is destroyed, or when the agent closes. Returning to an existing Activity makes its name current again without starting a load.
 
-To rename screens or exclude container Activities, provide a resolver. EDOT calls it once per created Activity; return `null` to exclude that Activity.
+While a load is open, spans whose parent context has no valid span become children of the load, including spans built with `setParent(Context.root())`. To start a new trace during a load, call `setNoParent()` on the span builder.
+
+To rename Activities or exclude those that only host other screens, pass a resolver to `ActivityScreenTrackingStrategy`. EDOT calls it once for each created Activity; return `null` to exclude that Activity.
 
 ```kotlin
 import co.elastic.otel.android.ElasticApmAgent
-import co.elastic.otel.android.connectivity.Authentication
 import co.elastic.otel.android.features.screen.ActivityScreenTrackingStrategy
-import co.elastic.otel.android.features.screen.ScreenResolver
 
-val agent = ElasticApmAgent.builder(application)
-    .setExportUrl("https://your-otlp-endpoint.example.com")
-    .setExportAuthentication(Authentication.ApiKey("your-api-key"))
-    .setScreenTrackingStrategy(ActivityScreenTrackingStrategy(application, ScreenResolver { activity ->
-        when (activity) {
-            is MainActivity -> "Home"
-            is ContainerActivity -> null
-            else -> activity.javaClass.simpleName
-        }
-    }))
-    .build()
+class MyApp : android.app.Application() {
+
+    override fun onCreate() {
+        super.onCreate()
+        val agent = ElasticApmAgent.builder(this)
+            // ...
+            .setScreenTrackingStrategy(ActivityScreenTrackingStrategy(this) { activity ->
+                when (activity) {
+                    is MainActivity -> "Home"
+                    is ContainerActivity -> null
+                    else -> activity.javaClass.simpleName
+                }
+            })
+            .build()
+    }
+}
 ```
 
-To let your application report its own screens, such as Compose destinations, disable Activity detection with `.setScreenTrackingStrategy(null)` when building the agent. Use the recorder to set a screen name or measure a load:
+#### Report screens from your application
+
+Use `agent.getScreenRecorder()` to report screens from your own code:
+
+- `setCurrentScreen(name)` makes `name` the current screen.
+- `startScreenLoad(name)` makes `name` current and starts a load. Call `end()` on the returned handle, from any thread, when the screen has drawn. Later `end()` calls have no effect.
 
 ```kotlin
 val recorder = agent.getScreenRecorder()
 recorder.setCurrentScreen("Cart")
 
 val load = recorder.startScreenLoad("Checkout")
-// In your screen's first-draw callback:
+// When the Checkout screen has drawn:
 load.end()
 ```
 
-Keep the handle returned by `startScreenLoad` and call `end()` when the screen has drawn. Repeated calls to `end()` have no effect. Use `setCurrentScreen` when you want to update the name without measuring a load. Recorder calls after `agent.close()` have no effect.
+The current screen is a single process-wide name, and the most recent call from EDOT or your application sets it. For example, resuming an Activity replaces a name your application set. Exclude that Activity with the resolver, or pass `null` to `setScreenTrackingStrategy` to turn off Activity detection. Recorder calls after `agent.close()` have no effect.
 
-For Compose navigation, observe your `NavController` from a composable to use each destination's route as its screen name:
+For Compose navigation, set each destination's route as the current screen. A destination change happens before the destination draws, so the example records names without loads:
 
 ```kotlin
 import androidx.compose.runtime.Composable
@@ -191,7 +201,29 @@ fun TrackScreens(agent: ElasticApmAgent, navController: NavController) {
 }
 ```
 
-For reusable detection, implement `ScreenTrackingStrategy.start(recorder)` and pass the strategy to `setScreenTrackingStrategy`. EDOT starts it during agent initialization and closes its returned `Closeable` when the agent closes.
+#### Replace Activity detection
+
+To replace Activity detection with your own detection for the agent's lifetime, implement `ScreenTrackingStrategy` and pass it to `setScreenTrackingStrategy`. EDOT calls `start` on the thread that calls `build()` and closes the returned `Closeable` on the thread that calls `agent.close()`. The following strategy reports the screens of an application-defined `AppRouter`:
+
+```kotlin
+import co.elastic.otel.android.features.screen.ScreenRecorder
+import co.elastic.otel.android.features.screen.ScreenTrackingStrategy
+import java.io.Closeable
+
+class RouterScreenTracking(private val router: AppRouter) : ScreenTrackingStrategy {
+
+    override fun start(recorder: ScreenRecorder): Closeable {
+        val listener = AppRouter.Listener { route -> recorder.setCurrentScreen(route.name) }
+        router.addListener(listener)
+        return Closeable { router.removeListener(listener) }
+    }
+}
+
+val agent = ElasticApmAgent.builder(application)
+    // ...
+    .setScreenTrackingStrategy(RouterScreenTracking(router))
+    .build()
+```
 
 ### Session behavior
 

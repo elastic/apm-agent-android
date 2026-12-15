@@ -36,98 +36,84 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal object CurrentScreen {
     private val lock = Any()
     private data class State(val name: String?, val load: Load?, val owner: DefaultScreenRecorder?)
+    private class PendingLoad(val startedAtNano: Long, val startedAt: Long) {
+        var supersededAt: Long? = null
+        var nameChanged = false
+    }
+    private var pending: PendingLoad? = null
     @Volatile private var state = State(null, null, null)
     val name: String? get() = state.name
 
     fun set(name: String, owner: DefaultScreenRecorder) {
         synchronized(lock) {
-            if (!owner.closed.get()) state = state.copy(name = name, owner = owner)
+            if (owner.closed.get()) return
+            pending?.nameChanged = true
+            state = state.copy(name = name, owner = owner)
         }
     }
 
-    fun start(name: String, owner: DefaultScreenRecorder, clock: Clock): Load? {
-        val load: Load
-        val completion: Completion?
-        // Only memory transitions belong under this lock. Span callbacks and export run outside it.
-        synchronized(lock) {
+    fun start(name: String, owner: DefaultScreenRecorder, clock: Clock): ScreenLoad? {
+        // A span processor can start another load or change the screen before startSpan returns.
+        val start = synchronized(lock) {
             if (owner.closed.get()) return null
-            val nowNanos = clock.nanoTime()
-            val now = clock.now()
-            load = Load(owner, clock, now, nowNanos)
-            completion = state.load?.finish(nowNanos)
-            state = State(name, load, owner)
+            val next = PendingLoad(clock.nanoTime(), clock.now())
+            pending?.supersededAt = next.startedAtNano
+            pending = next
+            next
         }
-        completion?.complete()
+        val span = owner.startSpan(name, start.startedAt)
+        val load = Load(owner, span, clock, start.startedAt, start.startedAtNano)
+        // Publish the name and parent together. Span callbacks and export stay outside the lock.
+        val toFinish = synchronized(lock) {
+            if (pending === start) pending = null
+            if (start.supersededAt != null || owner.closed.get()) {
+                load
+            } else {
+                val previous = state.load
+                state = if (start.nameChanged) state.copy(load = load) else State(name, load, owner)
+                previous
+            }
+        }
+        toFinish?.finish(start.supersededAt ?: start.startedAtNano)
         return load
     }
 
     fun parent(context: Context): Context {
         if (Span.fromContext(context).spanContext.isValid) return context
-        return state.load?.span()?.let { context.with(it) } ?: context
+        return state.load?.span?.let { context.with(it) } ?: context
     }
 
     fun close(owner: DefaultScreenRecorder) {
-        val completion: Completion?
-        synchronized(lock) {
+        val load = synchronized(lock) {
             if (!owner.closed.compareAndSet(false, true)) return
-            val load = state.load?.takeIf { it.owner === owner }
-            completion = load?.finish(load.clock.nanoTime())
+            val ownedLoad = state.load?.takeIf { it.owner === owner }
             state = State(
                 if (state.owner === owner) null else state.name,
-                if (load != null) null else state.load,
+                if (ownedLoad != null) null else state.load,
                 if (state.owner === owner) null else state.owner
             )
+            ownedLoad
         }
-        completion?.complete()
+        load?.finish()
     }
 
-    internal data class Completion(val span: Span, val time: Long) {
-        fun complete() { span.end(time, TimeUnit.NANOSECONDS) }
-    }
-
-    internal class Load(
+    private class Load(
         val owner: DefaultScreenRecorder,
-        val clock: Clock,
-        val startedAt: Long,
+        val span: Span,
+        private val clock: Clock,
+        private val startedAt: Long,
         private val startedAtNano: Long
     ) : ScreenLoad {
-        private sealed interface Status {
-            object Pending : Status
-            class Recording(val span: Span) : Status
-            class Ended(val time: Long) : Status
+        fun finish(nanoTime: Long = clock.nanoTime()) {
+            span.end(startedAt + maxOf(0L, nanoTime - startedAtNano), TimeUnit.NANOSECONDS)
         }
-        @Volatile private var status: Status = Status.Pending
-
-        fun span(): Span? = (status as? Status.Recording)?.span
-
-        fun bind(span: Span) {
-            val completion = synchronized(lock) {
-                val previous = status
-                if (previous is Status.Ended) Completion(span, previous.time)
-                else { status = Status.Recording(span); null }
-            }
-            completion?.complete()
-        }
-
-        fun timeAt(nanoTime: Long): Long = startedAt + maxOf(0L, nanoTime - startedAtNano)
-
-        private fun finishLocked(nanoTime: Long): Completion? {
-            val previous = status
-            if (previous is Status.Ended) return null
-            val end = timeAt(nanoTime)
-            status = Status.Ended(end)
-            return (previous as? Status.Recording)?.let { Completion(it.span, end) }
-        }
-
-        internal fun finish(time: Long): Completion? = finishLocked(time)
 
         override fun end() {
-            val completion = synchronized(lock) {
-                val result = finishLocked(clock.nanoTime())
-                if (state.load === this) state = state.copy(load = null)
-                result
+            synchronized(lock) {
+                if (state.load !== this) return
+                state = state.copy(load = null)
             }
-            completion?.complete()
+            finish()
         }
     }
 }
@@ -140,16 +126,18 @@ internal class DefaultScreenRecorder(
 
     override fun setCurrentScreen(name: String) { CurrentScreen.set(name, this) }
 
-    override fun startScreenLoad(name: String): ScreenLoad {
-        val load = CurrentScreen.start(name, this, clock) ?: return NOOP_LOAD
+    override fun startScreenLoad(name: String): ScreenLoad =
+        CurrentScreen.start(name, this, clock) ?: NOOP_LOAD
+
+    internal fun startSpan(name: String, startedAt: Long): Span {
         val span = openTelemetry.getTracer("co.elastic.otel.android.screen")
             .spanBuilder("elastic.app.screen.load")
             .setAttribute(APP_SCREEN_NAME, name)
-            .setStartTimestamp(load.startedAt, TimeUnit.NANOSECONDS)
+            .setStartTimestamp(startedAt, TimeUnit.NANOSECONDS)
             .startSpan()
+        // The common attributes processor can stamp the previous screen during startSpan().
         span.setAttribute(APP_SCREEN_NAME, name)
-        load.bind(span)
-        return load
+        return span
     }
 
     override fun close() { CurrentScreen.close(this) }

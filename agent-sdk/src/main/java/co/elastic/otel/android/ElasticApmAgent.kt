@@ -81,7 +81,6 @@ class ElasticApmAgent internal constructor(
         screenTrackingInstallation = screenTrackingStrategy?.start(getScreenRecorder())
     }
 
-    /** Returns the recorder for screens reported by the application. */
     fun getScreenRecorder(): ScreenRecorder = delegate.openTelemetry.screenRecorder
 
     override fun getOpenTelemetry(): OpenTelemetry {
@@ -102,9 +101,11 @@ class ElasticApmAgent internal constructor(
 
     override fun close() {
         if (closed.compareAndSet(false, true)) {
-            screenTrackingInstallation?.close()
-            delegate.close()
-            centralConfigurationManager?.close()
+            centralConfigurationManager.use {
+                delegate.use {
+                    screenTrackingInstallation?.close()
+                }
+            }
         }
     }
 
@@ -326,7 +327,7 @@ class ElasticApmAgent internal constructor(
             managementAuthentication = value
         }
 
-        /** Selects screen detection; null disables it while leaving the recorder available. */
+        /** Replaces Activity tracking. Pass `null` for manual recording without automatic detection. */
         fun setScreenTrackingStrategy(value: ScreenTrackingStrategy?) = apply {
             screenTrackingStrategy = value
         }

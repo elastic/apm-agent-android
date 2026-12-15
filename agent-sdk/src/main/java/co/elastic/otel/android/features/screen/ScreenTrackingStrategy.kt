@@ -20,7 +20,7 @@ package co.elastic.otel.android.features.screen
 
 import java.io.Closeable
 
-/** Installs screen detection when the agent starts; the returned installation closes with it. */
 fun interface ScreenTrackingStrategy {
+    /** Runs on the `build()` thread. The returned handle closes on the `agent.close()` thread. */
     fun start(recorder: ScreenRecorder): Closeable
 }

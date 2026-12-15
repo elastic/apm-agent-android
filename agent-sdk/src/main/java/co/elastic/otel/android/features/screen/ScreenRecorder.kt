@@ -21,14 +21,14 @@ package co.elastic.otel.android.features.screen
 import androidx.annotation.CheckResult
 
 /**
- * Records the process-wide screen used by subsequent spans and logs.
+ * Records the process-wide screen for spans and logs. Safe to call from any thread.
  * Calls after the owning agent closes have no effect.
  */
 interface ScreenRecorder {
-    /** Makes [name] current and starts a load; end the returned handle after drawing. */
+    /** Makes [name] current and replaces any open load. End the returned handle after drawing. */
     @CheckResult(suggest = "#setCurrentScreen(String)")
     fun startScreenLoad(name: String): ScreenLoad
 
-    /** Makes [name] current without recording a screen load. */
+    /** Makes [name] current without starting or ending a load. */
     fun setCurrentScreen(name: String)
 }

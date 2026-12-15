@@ -18,8 +18,7 @@
  */
 package co.elastic.otel.android.features.screen
 
-/** A screen load that can be ended from any thread. */
 interface ScreenLoad {
-    /** Ends only this load; subsequent calls have no effect. */
+    /** Ends this load from any thread. Repeated calls have no effect. */
     fun end()
 }

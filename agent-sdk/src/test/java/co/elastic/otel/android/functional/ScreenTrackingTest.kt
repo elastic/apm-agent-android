@@ -25,8 +25,8 @@ import android.os.Looper
 import android.graphics.Canvas
 import android.view.View
 import co.elastic.otel.android.features.screen.ActivityScreenTrackingStrategy
+import co.elastic.otel.android.features.screen.ScreenLoad
 import co.elastic.otel.android.features.screen.ScreenTrackingStrategy
-import co.elastic.otel.android.features.screen.ScreenResolver
 import java.io.Closeable
 import org.robolectric.Robolectric
 import org.robolectric.Shadows.shadowOf
@@ -44,12 +44,15 @@ import io.opentelemetry.context.ContextKey
 import io.opentelemetry.sdk.common.CompletableResultCode
 import io.opentelemetry.sdk.trace.data.SpanData
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
 import io.opentelemetry.sdk.trace.SpanProcessor
 import io.opentelemetry.sdk.trace.ReadWriteSpan
 import io.opentelemetry.sdk.trace.ReadableSpan
 import io.opentelemetry.sdk.trace.export.SpanExporter
 import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor
 import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.awaitility.Awaitility.await
 import org.junit.After
 import org.junit.Before
@@ -65,11 +68,15 @@ class ScreenTrackingTest {
     private lateinit var agent: ElasticApmAgent
     private val exporters = InMemoryExporterProvider()
     private val exportedSpans = CopyOnWriteArrayList<SpanData>()
+    private var onSpanStart: (ReadWriteSpan) -> Unit = {}
+    private var onSpanEnd: (ReadableSpan) -> Unit = {}
     private val contextKey = ContextKey.named<String>("screen-test-context")
     private val screenName = AttributeKey.stringKey("app.screen.name")
 
     @Before
     fun setUp() {
+        // Load the context provider in Robolectric's sandbox before the metrics worker can initialize it.
+        Context.current()
         buildAgent()
     }
 
@@ -95,10 +102,11 @@ class ScreenTrackingTest {
                     SpanProcessor.composite(object : SpanProcessor {
                         override fun onStart(parentContext: Context, span: ReadWriteSpan) {
                             parentContext.get(contextKey)?.let { span.setAttribute("test.context", it) }
+                            onSpanStart(span)
                         }
                         override fun isStartRequired() = true
-                        override fun onEnd(span: ReadableSpan) {}
-                        override fun isEndRequired() = false
+                        override fun onEnd(span: ReadableSpan) = onSpanEnd(span)
+                        override fun isEndRequired() = true
                     }, SimpleSpanProcessor.create(exporter))
             })
             .apply {
@@ -151,6 +159,55 @@ class ScreenTrackingTest {
         assertThat(spans).hasSize(2)
         assertThat(spans.map { it.name }).containsOnly("elastic.app.screen.load")
         assertThat(spans.map { it.attributes.get(screenName) }).containsExactly("Home", "Details")
+    }
+
+    @Test
+    fun `a load started by a span processor supersedes the load that triggered it`() {
+        val recorder = agent.getScreenRecorder()
+        lateinit var details: ScreenLoad
+        onSpanStart = {
+            onSpanStart = {}
+            details = recorder.startScreenLoad("Details")
+        }
+        val home = recorder.startScreenLoad("Home")
+        home.end()
+        agent.getOpenTelemetry().getTracer("screen-test").spanBuilder("request").startSpan().end()
+        details.end()
+        assertRequestBelongsToDetails()
+    }
+
+    @Test
+    fun `requests see the new load while the previous load is being exported`() {
+        val recorder = agent.getScreenRecorder()
+        val home = recorder.startScreenLoad("Home")
+        val endingHome = CountDownLatch(1)
+        val resumeExport = CountDownLatch(1)
+        onSpanEnd = { span ->
+            if (span.getAttribute(screenName) == "Home") {
+                endingHome.countDown()
+                check(resumeExport.await(5, TimeUnit.SECONDS))
+            }
+        }
+        val replacement = FutureTask { recorder.startScreenLoad("Details") }
+        Thread(replacement).start()
+        try {
+            assertThat(endingHome.await(5, TimeUnit.SECONDS)).isTrue()
+            agent.getOpenTelemetry().getTracer("screen-test").spanBuilder("request").startSpan().end()
+        } finally {
+            resumeExport.countDown()
+            replacement.get(5, TimeUnit.SECONDS).end()
+            home.end()
+        }
+        assertRequestBelongsToDetails()
+    }
+
+    private fun assertRequestBelongsToDetails() {
+        val request = exportedSpans.single { it.name == "request" }
+        val details = exportedSpans.single {
+            it.name == "elastic.app.screen.load" && it.attributes.get(screenName) == "Details"
+        }
+        assertThat(request.attributes.get(screenName)).isEqualTo("Details")
+        assertThat(request.parentSpanId).isEqualTo(details.spanId)
     }
 
     @Test
@@ -308,10 +365,10 @@ class ScreenTrackingTest {
     fun `resolvers rename or exclude Activities and resolve each only once`() {
         agent.close()
         val resolved = mutableListOf<Activity>()
-        buildAgent(ActivityScreenTrackingStrategy(RuntimeEnvironment.getApplication(), ScreenResolver {
+        buildAgent(ActivityScreenTrackingStrategy(RuntimeEnvironment.getApplication()) {
             resolved.add(it)
             if (it is DetailsActivity) null else "Home"
-        }))
+        })
         val home = Robolectric.buildActivity(HomeActivity::class.java).setup().visible()
         drawFrames()
         home.pause().stop()
@@ -359,6 +416,20 @@ class ScreenTrackingTest {
         agent.close()
         agent.close()
         assertThat(closes).isEqualTo(1)
+    }
+
+    @Test
+    fun `agent still closes an open load when strategy cleanup throws`() {
+        agent.close()
+        val failure = IllegalStateException("Strategy cleanup failed")
+        buildAgent(ScreenTrackingStrategy { Closeable { throw failure } })
+        val load = agent.getScreenRecorder().startScreenLoad("Home")
+
+        assertThatThrownBy { agent.close() }.isSameAs(failure)
+        assertThat(exportedSpans.single().attributes.get(screenName)).isEqualTo("Home")
+        load.end()
+        agent.close()
+        assertThat(exportedSpans).hasSize(1)
     }
 
     @Test

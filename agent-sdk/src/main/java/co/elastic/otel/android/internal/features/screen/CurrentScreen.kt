@@ -52,7 +52,7 @@ internal object CurrentScreen {
         synchronized(lock) {
             if (owner.closed.get()) return null
             val nowNanos = clock.nanoTime()
-            val now = maxOf(clock.now(), state.load?.timeAt(nowNanos) ?: Long.MIN_VALUE)
+            val now = clock.now()
             load = Load(owner, clock, now, nowNanos)
             completion = state.load?.finish(nowNanos)
             state = State(name, load, owner)

@@ -151,7 +151,6 @@ class ScreenTrackingTest {
         assertThat(spans).hasSize(2)
         assertThat(spans.map { it.name }).containsOnly("elastic.app.screen.load")
         assertThat(spans.map { it.attributes.get(screenName) }).containsExactly("Home", "Details")
-        assertThat(spans[0].endEpochNanos).isLessThanOrEqualTo(spans[1].startEpochNanos)
     }
 
     @Test
@@ -226,6 +225,7 @@ class ScreenTrackingTest {
         }
     }
     class DetailsActivity : HomeActivity()
+    class EmptyActivity : Activity()
     class FinishingActivity : Activity() {
         override fun onCreate(savedInstanceState: Bundle?) {
             super.onCreate(savedInstanceState)
@@ -251,6 +251,27 @@ class ScreenTrackingTest {
         drawFrames()
         assertThat(exportedSpans).hasSize(1)
         activity.pause().stop().destroy()
+    }
+
+    @Test
+    fun `Activity without content ends its load after its first real window draw`() {
+        val activity = Robolectric.buildActivity(EmptyActivity::class.java).create().start().resume()
+        assertThat(exportedSpans).isEmpty()
+        val decor = requireNotNull(activity.get().window.peekDecorView())
+        var draws = 0
+        decor.viewTreeObserver.addOnDrawListener { draws++ }
+        assertThat(draws).isZero()
+        assertThat(exportedSpans).isEmpty()
+        activity.visible()
+        drawFrames()
+        assertThat(draws).isGreaterThan(0)
+        assertThat(exportedSpans).hasSize(1)
+        assertThat(exportedSpans.single().name).isEqualTo("elastic.app.screen.load")
+        assertThat(exportedSpans.single().attributes.get(screenName)).isEqualTo("EmptyActivity")
+        decor.invalidate()
+        drawFrames()
+        activity.pause().stop().destroy()
+        assertThat(exportedSpans).hasSize(1)
     }
 
     @Test

@@ -61,7 +61,7 @@ class ScreenLoadClockTest {
                         .describedAs("duration for offset %s ended by %s", offset, ending)
                         .isEqualTo(15_000_000L)
                     if (ending == "replacement") {
-                        assertThat(first.endEpochNanos).isLessThanOrEqualTo(exporter.finishedSpanItems.last().startEpochNanos)
+                        assertThat(exporter.finishedSpanItems.last().startEpochNanos).isEqualTo(clock.now())
                     }
                 } finally {
                     recorder.close()

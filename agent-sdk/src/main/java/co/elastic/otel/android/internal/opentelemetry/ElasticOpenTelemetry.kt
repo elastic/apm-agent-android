@@ -154,7 +154,7 @@ class ElasticOpenTelemetry private constructor(
             }
             val finalProcessorFactory = processorFactory
                 ?: DefaultProcessorFactory(serviceManager.getBackgroundWorkService())
-            val resourceBuilder = Resource.builder()
+            val resourceBuilder = Resource.getDefault().toBuilder()
                 .put(ServiceAttributes.SERVICE_NAME, serviceName)
                 .put(
                     ServiceAttributes.SERVICE_VERSION,
@@ -179,9 +179,9 @@ class ElasticOpenTelemetry private constructor(
                     ProcessIncubatingAttributes.PROCESS_RUNTIME_VERSION,
                     System.getProperty("java.vm.version")
                 )
-                .put(TelemetryAttributes.TELEMETRY_SDK_NAME, "android")
-                .put(TelemetryAttributes.TELEMETRY_SDK_VERSION, BuildConfig.APM_AGENT_VERSION)
-                .put(TelemetryAttributes.TELEMETRY_SDK_LANGUAGE, "java")
+                .put(TelemetryAttributes.TELEMETRY_DISTRO_NAME, "elastic")
+                .put(TelemetryAttributes.TELEMETRY_DISTRO_VERSION, BuildConfig.APM_AGENT_VERSION)
+                .put(AttributeKey.stringKey("agent.name"), "android/java")
             serviceManager.getAppInfoService().getBuildId()?.let {
                 resourceBuilder.put(AttributeKey.stringKey("app.build_id"), it)
             }

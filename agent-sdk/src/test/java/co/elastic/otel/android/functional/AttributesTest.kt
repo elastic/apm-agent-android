@@ -141,8 +141,14 @@ internal class AttributesTest : ExporterProvider, ProcessorFactory {
             .put("service.name", "service-name")
             .put("service.version", "0.0.0")
             .put("telemetry.sdk.language", "java")
-            .put("telemetry.sdk.name", "android")
-            .put("telemetry.sdk.version", System.getProperty("agent_version")!!)
+            .put("telemetry.sdk.name", "opentelemetry")
+            .put(
+                "telemetry.sdk.version",
+                Resource.getDefault().getAttribute(AttributeKey.stringKey("telemetry.sdk.version"))!!
+            )
+            .put("telemetry.distro.name", "elastic")
+            .put("telemetry.distro.version", System.getProperty("agent_version")!!)
+            .put("agent.name", "android/java")
             .build()
 
         sendSpan()
@@ -168,10 +174,11 @@ internal class AttributesTest : ExporterProvider, ProcessorFactory {
         initialize(resourceInterceptor = {
             it.merge(
                 Resource.create(
-                    Attributes.of(
-                        AttributeKey.stringKey("custom.key"),
-                        "custom value"
-                    )
+                    Attributes.builder()
+                        .put("custom.key", "custom value")
+                        .put("telemetry.distro.name", "custom distro")
+                        .put("agent.name", "custom agent")
+                        .build()
                 )
             )
         })
@@ -192,8 +199,14 @@ internal class AttributesTest : ExporterProvider, ProcessorFactory {
             .put("service.name", "service-name")
             .put("service.version", "0.0.0")
             .put("telemetry.sdk.language", "java")
-            .put("telemetry.sdk.name", "android")
-            .put("telemetry.sdk.version", System.getProperty("agent_version")!!)
+            .put("telemetry.sdk.name", "opentelemetry")
+            .put(
+                "telemetry.sdk.version",
+                Resource.getDefault().getAttribute(AttributeKey.stringKey("telemetry.sdk.version"))!!
+            )
+            .put("telemetry.distro.name", "custom distro")
+            .put("telemetry.distro.version", System.getProperty("agent_version")!!)
+            .put("agent.name", "custom agent")
             .put("custom.key", "custom value")
             .build()
 
@@ -234,8 +247,14 @@ internal class AttributesTest : ExporterProvider, ProcessorFactory {
             .put("service.name", "service-name")
             .put("service.version", "1.2.3")
             .put("telemetry.sdk.language", "java")
-            .put("telemetry.sdk.name", "android")
-            .put("telemetry.sdk.version", System.getProperty("agent_version")!!)
+            .put("telemetry.sdk.name", "opentelemetry")
+            .put(
+                "telemetry.sdk.version",
+                Resource.getDefault().getAttribute(AttributeKey.stringKey("telemetry.sdk.version"))!!
+            )
+            .put("telemetry.distro.name", "elastic")
+            .put("telemetry.distro.version", System.getProperty("agent_version")!!)
+            .put("agent.name", "android/java")
             .build()
 
         sendSpan()

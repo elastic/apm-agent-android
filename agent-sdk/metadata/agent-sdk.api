@@ -6,6 +6,7 @@ public final class co/elastic/otel/android/ElasticApmAgent : co/elastic/otel/and
 	public fun flushMetrics ()Lio/opentelemetry/sdk/common/CompletableResultCode;
 	public fun flushSpans ()Lio/opentelemetry/sdk/common/CompletableResultCode;
 	public fun getOpenTelemetry ()Lio/opentelemetry/api/OpenTelemetry;
+	public final fun getScreenRecorder ()Lco/elastic/otel/android/features/screen/ScreenRecorder;
 	public final fun setExportEndpointConfiguration (Lco/elastic/otel/android/connectivity/ExportEndpointConfiguration;)V
 }
 
@@ -119,6 +120,10 @@ public abstract class co/elastic/otel/android/features/diskbuffering/DiskBufferi
 public final class co/elastic/otel/android/features/diskbuffering/DiskBufferingConfiguration$Companion {
 	public final fun disabled ()Lco/elastic/otel/android/features/diskbuffering/DiskBufferingConfiguration;
 	public final fun enabled ()Lco/elastic/otel/android/features/diskbuffering/DiskBufferingConfiguration;
+}
+
+public abstract interface class co/elastic/otel/android/features/screen/ScreenRecorder {
+	public abstract fun setCurrentScreen (Ljava/lang/String;)V
 }
 
 public abstract interface class co/elastic/otel/android/features/session/Session {

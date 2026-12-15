@@ -18,6 +18,8 @@
  */
 package co.elastic.otel.android.internal.attributes
 
+import co.elastic.otel.android.internal.features.screen.CurrentScreen
+import io.opentelemetry.semconv.incubating.AppIncubatingAttributes
 import co.elastic.otel.android.features.session.SessionProvider
 import co.elastic.otel.android.interceptor.Interceptor
 import co.elastic.otel.android.internal.services.ServiceManager
@@ -41,6 +43,7 @@ internal class CommonAttributesInterceptor(
 
     override fun intercept(item: Attributes): Attributes {
         val builder = Attributes.builder().putAll(item)
+        CurrentScreen.name?.let { builder.put(AppIncubatingAttributes.APP_SCREEN_NAME, it) }
         val networkType = networkService.getType()
 
         builder.put(NetworkIncubatingAttributes.NETWORK_CONNECTION_TYPE, networkType.name)

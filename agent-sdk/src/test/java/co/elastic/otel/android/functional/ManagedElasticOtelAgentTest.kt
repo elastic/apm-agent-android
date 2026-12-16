@@ -785,6 +785,53 @@ class ManagedElasticOtelAgentTest {
     }
 
     @Test
+    fun `Records keep caller supplied session attributes`() {
+        val currentTime = AtomicLong(1)
+        val timeProvider = spyk(SystemTimeProvider())
+        every { timeProvider.getCurrentTimeMillis() } answers { currentTime.get() }
+        val id = AtomicInteger()
+        agent = initialize(
+            sessionIdGenerator = { "session-${id.incrementAndGet()}" },
+            systemTimeProvider = timeProvider
+        )
+        awaitForOpenGates()
+        sendSpan()
+        currentTime.addAndGet(TimeUnit.MINUTES.toMillis(30))
+        sendLog()
+        verifySessionId(getApplicationLogs().single().attributes, "session-2", "session-1")
+        inMemoryExporters.resetExporters()
+
+        val previousIds = listOf(null, "caller-previous-id")
+        previousIds.forEach { previousId ->
+            val attributes = Attributes.builder().put("session.id", "caller-id").apply {
+                previousId?.let { put("session.previous_id", it) }
+            }.build()
+            agent.getOpenTelemetry().getTracer("TestTracer")
+                .spanBuilder("caller-session")
+                .setAllAttributes(attributes)
+                .startSpan()
+                .end()
+            agent.getOpenTelemetry().logsBridge.get("LoggerScope").logRecordBuilder()
+                .setAllAttributes(attributes)
+                .setBody("Caller session")
+                .emit()
+        }
+        sendSpan()
+        sendLog()
+
+        val spans = inMemoryExporters.getFinishedSpans()
+        val logs = getApplicationLogs()
+        assertThat(spans).hasSize(3)
+        assertThat(logs).hasSize(3)
+        previousIds.forEachIndexed { index, previousId ->
+            verifySessionId(spans[index].attributes, "caller-id", previousId)
+            verifySessionId(logs[index].attributes, "caller-id", previousId)
+        }
+        verifySessionId(spans.last().attributes, "session-2", "session-1")
+        verifySessionId(logs.last().attributes, "session-2", "session-1")
+    }
+
+    @Test
     fun `Concurrent records rotate once and keep session identity paired`() {
         val currentTime = AtomicLong(1)
         val timeProvider = spyk(SystemTimeProvider())

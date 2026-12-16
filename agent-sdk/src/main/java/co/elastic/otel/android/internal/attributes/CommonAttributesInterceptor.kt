@@ -48,10 +48,12 @@ internal class CommonAttributesInterceptor(
         val networkType = networkService.getType()
 
         builder.put(NetworkIncubatingAttributes.NETWORK_CONNECTION_TYPE, networkType.name)
-        sessionProvider.getSession()?.let { session ->
-            builder.put(SessionIncubatingAttributes.SESSION_ID, session.getId())
-            (session as? DefaultSession)?.previousId?.let {
-                builder.put(SessionIncubatingAttributes.SESSION_PREVIOUS_ID, it)
+        if (item.get(SessionIncubatingAttributes.SESSION_ID) == null) {
+            sessionProvider.getSession()?.let { session ->
+                builder.put(SessionIncubatingAttributes.SESSION_ID, session.getId())
+                (session as? DefaultSession)?.previousId?.let {
+                    builder.put(SessionIncubatingAttributes.SESSION_PREVIOUS_ID, it)
+                }
             }
         }
 

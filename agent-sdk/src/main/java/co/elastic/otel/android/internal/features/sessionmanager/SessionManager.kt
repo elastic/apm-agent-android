@@ -30,6 +30,7 @@ import co.elastic.otel.android.internal.utilities.cache.PreferencesLongCacheHand
 import co.elastic.otel.android.internal.utilities.cache.PreferencesStringCacheHandler
 import io.opentelemetry.api.OpenTelemetry
 import io.opentelemetry.api.logs.Logger
+import io.opentelemetry.semconv.incubating.SessionIncubatingAttributes
 import io.opentelemetry.semconv.incubating.SessionIncubatingEvents
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
@@ -50,7 +51,6 @@ internal class SessionManager private constructor(
     private var session: InnerSession? = null
     private val sessionLock = Any()
     private lateinit var logger: Logger
-    private val startingSession = ThreadLocal<DefaultSession>()
     private val listeners = CopyOnWriteArrayList<Listener>()
 
     companion object {
@@ -100,8 +100,6 @@ internal class SessionManager private constructor(
     }
 
     override fun getSession(): Session? {
-        // A start event uses the session that created it, even if another thread has rotated.
-        startingSession.get()?.let { return it }
         var created = false
         val result = synchronized(sessionLock) {
             var currentSession = session
@@ -117,14 +115,13 @@ internal class SessionManager private constructor(
             }
         }
         if (created && result != null) {
-            // Logging re-enters getSession through the attributes interceptor. Pin the snapshot
-            // and emit after releasing sessionLock and notifying the sampling listener.
-            startingSession.set(result)
-            try {
-                logger.logRecordBuilder().setEventName(SessionIncubatingEvents.SESSION_START).emit()
-            } finally {
-                startingSession.remove()
+            val event = logger.logRecordBuilder()
+                .setEventName(SessionIncubatingEvents.SESSION_START)
+                .setAttribute(SessionIncubatingAttributes.SESSION_ID, result.getId())
+            result.previousId?.let {
+                event.setAttribute(SessionIncubatingAttributes.SESSION_PREVIOUS_ID, it)
             }
+            event.emit()
         }
         return result
     }

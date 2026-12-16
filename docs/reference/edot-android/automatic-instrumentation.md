@@ -84,7 +84,7 @@ The following automatic instrumentations are supported.
 edot_android: ga 1.12.0
 ```
 
-Activity screen tracking is bundled with the agent and enabled by default. See [Screen tracking](configuration.md#screen-tracking) to customize screen names and detection or report screens from your application.
+EDOT Android tracks Activities by default without an additional Gradle plugin. It adds `app.screen.name` to spans and log records and creates an `elastic.app.screen.load` span when a tracked Activity is created or recreated. See [Configuration](configuration.md#screen-tracking) to customize detection or report screens yourself.
 
 ### OkHttp
 

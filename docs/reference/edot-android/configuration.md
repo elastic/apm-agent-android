@@ -133,7 +133,7 @@ class MyApp : android.app.Application {
 edot_android: ga 1.12.0
 ```
 
-EDOT Android adds the current screen name as the `app.screen.name` attribute to spans and log records, including crash records. A span keeps the screen name from when it started. A log record uses the name current when it's emitted. For example, work queued on one screen can start on another and carry the second screen's name. Background work can carry the last screen name.
+EDOT Android adds the current screen name as the `app.screen.name` attribute to spans and log records, including crash records. A span keeps the screen name from when it started. A log record uses the name that is current when it's emitted. For example, work queued on one screen can start on another and carry the second screen's name. Background work can carry the last screen name.
 
 By default, EDOT Android tracks Activities created after the agent starts, using each Activity's simple class name. If you start the agent later, use the [screen recorder](#report-screens-from-your-application) to report the current screen. Use the recorder for individual destinations within an Activity, such as Fragments or Compose destinations.
 
@@ -141,7 +141,7 @@ Creating or recreating an Activity starts an `elastic.app.screen.load` span that
 
 While a load is open, spans whose parent context has no valid span become children of the load, including spans built with `setParent(Context.root())`. To start a new trace during a load, call `setNoParent()` on the span builder.
 
-To rename Activities or exclude those that only host other screens, pass a resolver to `ActivityScreenTrackingStrategy`. EDOT calls it once for each created Activity. Return `null` to exclude that Activity. If the resolver throws an exception, EDOT skips that Activity and keeps the previous screen name.
+To rename Activities or exclude those that only host other screens, pass a resolver to `ActivityScreenTrackingStrategy`. EDOT Android calls it once for each created Activity. Return `null` to exclude that Activity. If the resolver throws an exception, EDOT Android skips that Activity and keeps the previous screen name.
 
 ```kotlin
 import co.elastic.otel.android.ElasticApmAgent
@@ -181,11 +181,13 @@ val load = recorder.startScreenLoad("Checkout")
 load.end()
 ```
 
-The current screen is a single process-wide name, and the most recent call from EDOT or your application sets it. Recorder calls after `agent.close()` have no effect.
+The current screen is a single process-wide name, and the most recent call from EDOT Android or your application sets it. Recorder calls after `agent.close()` have no effect.
 
 Resuming a tracked Activity overwrites a destination name you set manually. In a mixed app, exclude the host Activity with the resolver shown above. In a Compose-only app, turn off Activity detection when you build the agent:
 
 ```kotlin
+import co.elastic.otel.android.ElasticApmAgent
+
 val agent = ElasticApmAgent.builder(application)
     // ...
     .setScreenTrackingStrategy(null)
@@ -214,9 +216,10 @@ fun TrackScreens(agent: ElasticApmAgent, navController: NavController) {
 
 #### Replace Activity detection
 
-To replace Activity detection with your own detection for the agent's lifetime, implement `ScreenTrackingStrategy` and pass it to `setScreenTrackingStrategy`. EDOT calls `start` on the thread that calls `build()` and closes the returned `Closeable` on the thread that calls `agent.close()`. The following strategy reports the screens of an application-defined `AppRouter`:
+To replace Activity detection with your own detection for the agent's lifetime, implement `ScreenTrackingStrategy` and pass it to `setScreenTrackingStrategy`. EDOT Android calls `start` on the thread that calls `build()` and closes the returned `Closeable` on the thread that calls `agent.close()`. The following strategy reports the screens of an application-defined `AppRouter`:
 
 ```kotlin
+import co.elastic.otel.android.ElasticApmAgent
 import co.elastic.otel.android.features.screen.ScreenRecorder
 import co.elastic.otel.android.features.screen.ScreenTrackingStrategy
 import java.io.Closeable

@@ -19,38 +19,30 @@
 package co.elastic.otel.android.functional
 
 import android.app.Activity
-import android.view.Window
+import android.graphics.Canvas
 import android.os.Bundle
 import android.os.Looper
-import android.graphics.Canvas
 import android.view.View
+import android.view.Window
+import co.elastic.otel.android.ElasticApmAgent
+import co.elastic.otel.android.features.diskbuffering.DiskBufferingConfiguration
 import co.elastic.otel.android.features.screen.ActivityScreenTrackingStrategy
 import co.elastic.otel.android.features.screen.ScreenLoad
 import co.elastic.otel.android.features.screen.ScreenTrackingStrategy
-import java.io.Closeable
-import org.robolectric.Robolectric
-import org.robolectric.Shadows.shadowOf
-import org.robolectric.annotation.GraphicsMode
-import co.elastic.otel.android.ElasticApmAgent
-import co.elastic.otel.android.features.diskbuffering.DiskBufferingConfiguration
+import co.elastic.otel.android.processors.ProcessorFactory
 import co.elastic.otel.android.test.exporter.InMemoryExporterProvider
 import co.elastic.otel.android.test.processor.SimpleProcessorFactory
 import co.elastic.otel.android.testutils.DummySntpClient
-import co.elastic.otel.android.processors.ProcessorFactory
 import io.opentelemetry.api.common.AttributeKey
-import io.opentelemetry.api.trace.Span
 import io.opentelemetry.context.Context
 import io.opentelemetry.context.ContextKey
 import io.opentelemetry.sdk.common.CompletableResultCode
-import io.opentelemetry.sdk.trace.data.SpanData
-import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.FutureTask
-import io.opentelemetry.sdk.trace.SpanProcessor
 import io.opentelemetry.sdk.trace.ReadWriteSpan
 import io.opentelemetry.sdk.trace.ReadableSpan
-import io.opentelemetry.sdk.trace.export.SpanExporter
+import io.opentelemetry.sdk.trace.SpanProcessor
+import io.opentelemetry.sdk.trace.data.SpanData
 import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor
+import io.opentelemetry.sdk.trace.export.SpanExporter
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.awaitility.Awaitility.await
@@ -58,8 +50,15 @@ import org.junit.After
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.GraphicsMode
+import java.io.Closeable
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
@@ -385,6 +384,28 @@ class ScreenTrackingTest {
     }
 
     @Test
+    fun `a resolver exception skips only the failing Activity and preserves the open load`() {
+        agent.close()
+        buildAgent(ActivityScreenTrackingStrategy(RuntimeEnvironment.getApplication()) {
+            if (it is DetailsActivity) error("Cannot resolve Details")
+            "Home"
+        })
+        val previous = agent.getScreenRecorder().startScreenLoad("Previous")
+        val skipped = Robolectric.buildActivity(DetailsActivity::class.java).setup().visible()
+        drawFrames()
+        emitLog()
+        skipped.pause().stop().destroy()
+        assertThat(exporters.getFinishedLogRecords().single().attributes.get(screenName)).isEqualTo("Previous")
+        assertThat(exportedSpans).isEmpty()
+        previous.end()
+
+        val home = Robolectric.buildActivity(HomeActivity::class.java).setup().visible()
+        drawFrames()
+        assertThat(exportedSpans.map { it.attributes.get(screenName) }).containsExactly("Previous", "Home")
+        home.pause().stop().destroy()
+    }
+
+    @Test
     fun `null strategy disables detection and keeps manual recording available`() {
         agent.close()
         buildAgent(null)
@@ -494,10 +515,6 @@ class ScreenTrackingTest {
 
     @Test
     fun `newest SDK window features survive onCreate and load ends on first draw`() {
-        assertWindowFeatureAndFirstDraw()
-    }
-
-    private fun assertWindowFeatureAndFirstDraw() {
         val activity = Robolectric.buildActivity(WindowFeatureActivity::class.java).create()
         assertThat(activity.get().decorWasAbsent).isTrue()
         assertThat(activity.get().featureAccepted).isTrue()

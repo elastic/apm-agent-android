@@ -19,14 +19,14 @@
 package co.elastic.otel.android.internal.opentelemetry
 
 import android.os.Build
-import co.elastic.otel.android.internal.features.screen.DefaultScreenRecorder
-import co.elastic.otel.android.internal.features.screen.ScreenParentingOpenTelemetry
 import co.elastic.otel.android.BuildConfig
 import co.elastic.otel.android.exporters.ExporterProvider
 import co.elastic.otel.android.features.session.SessionProvider
 import co.elastic.otel.android.interceptor.Interceptor
 import co.elastic.otel.android.internal.attributes.CommonAttributesInterceptor
 import co.elastic.otel.android.internal.attributes.SpanAttributesInterceptor
+import co.elastic.otel.android.internal.features.screen.DefaultScreenRecorder
+import co.elastic.otel.android.internal.features.screen.ScreenParentingOpenTelemetry
 import co.elastic.otel.android.internal.opentelemetry.processors.DefaultProcessorFactory
 import co.elastic.otel.android.internal.opentelemetry.processors.logs.LogRecordAttributesProcessor
 import co.elastic.otel.android.internal.opentelemetry.processors.spans.SpanAttributesProcessor

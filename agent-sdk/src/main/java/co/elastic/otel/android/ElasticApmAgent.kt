@@ -27,9 +27,8 @@ import co.elastic.otel.android.exporters.ExporterProvider
 import co.elastic.otel.android.exporters.configuration.ExportProtocol
 import co.elastic.otel.android.features.diskbuffering.DiskBufferingConfiguration
 import co.elastic.otel.android.features.screen.ActivityScreenTrackingStrategy
-import co.elastic.otel.android.features.screen.ScreenTrackingStrategy
 import co.elastic.otel.android.features.screen.ScreenRecorder
-import java.util.concurrent.atomic.AtomicBoolean
+import co.elastic.otel.android.features.screen.ScreenTrackingStrategy
 import co.elastic.otel.android.features.session.SessionIdGenerator
 import co.elastic.otel.android.interceptor.Interceptor
 import co.elastic.otel.android.internal.api.ManagedElasticOtelAgent
@@ -60,6 +59,8 @@ import io.opentelemetry.sdk.resources.Resource
 import io.opentelemetry.sdk.trace.SpanProcessor
 import io.opentelemetry.sdk.trace.data.SpanData
 import io.opentelemetry.sdk.trace.export.SpanExporter
+import java.io.Closeable
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Opinionated [ElasticOtelAgent] implementation.
@@ -73,7 +74,7 @@ class ElasticApmAgent internal constructor(
 ) : ManagedElasticOtelAgentContract {
 
     private val closed = AtomicBoolean(false)
-    private val screenTrackingInstallation: java.io.Closeable?
+    private val screenTrackingInstallation: Closeable?
 
     init {
         centralConfigurationManager?.initialize(delegate.openTelemetry)

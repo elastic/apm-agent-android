@@ -133,13 +133,15 @@ class MyApp : android.app.Application {
 edot_android: ga 1.12.0
 ```
 
-EDOT Android adds the current screen name as the `app.screen.name` attribute to spans and log records, including crash records. A span keeps the screen name from when it started; a log record uses the name current when it's emitted.
+EDOT Android adds the current screen name as the `app.screen.name` attribute to spans and log records, including crash records. A span keeps the screen name from when it started. A log record uses the name current when it's emitted. For example, work queued on one screen can start on another and carry the second screen's name. Background work can carry the last screen name.
 
-By default, each Activity is a screen named after its simple class name. Creating or recreating an Activity starts an `elastic.app.screen.load` span that ends after the Activity draws its first frame. An open load also ends when another load starts, when its Activity is destroyed, or when the agent closes. Returning to an existing Activity makes its name current again without starting a load.
+By default, EDOT Android tracks Activities created after the agent starts, using each Activity's simple class name. If you start the agent later, use the [screen recorder](#report-screens-from-your-application) to report the current screen. Use the recorder for individual destinations within an Activity, such as Fragments or Compose destinations.
+
+Creating or recreating an Activity starts an `elastic.app.screen.load` span that ends after the Activity draws its first frame. An open load also ends when another load starts, when its Activity is destroyed, or when the agent closes. The duration measures load time, not time spent on the screen. Returning to an existing Activity makes its name current again without starting a load.
 
 While a load is open, spans whose parent context has no valid span become children of the load, including spans built with `setParent(Context.root())`. To start a new trace during a load, call `setNoParent()` on the span builder.
 
-To rename Activities or exclude those that only host other screens, pass a resolver to `ActivityScreenTrackingStrategy`. EDOT calls it once for each created Activity; return `null` to exclude that Activity.
+To rename Activities or exclude those that only host other screens, pass a resolver to `ActivityScreenTrackingStrategy`. EDOT calls it once for each created Activity. Return `null` to exclude that Activity. If the resolver throws an exception, EDOT skips that Activity and keeps the previous screen name.
 
 ```kotlin
 import co.elastic.otel.android.ElasticApmAgent
@@ -163,7 +165,7 @@ class MyApp : android.app.Application() {
 }
 ```
 
-#### Report screens from your application
+#### Report screens from your application [report-screens-from-your-application]
 
 Use `agent.getScreenRecorder()` to report screens from your own code:
 
@@ -179,9 +181,18 @@ val load = recorder.startScreenLoad("Checkout")
 load.end()
 ```
 
-The current screen is a single process-wide name, and the most recent call from EDOT or your application sets it. For example, resuming an Activity replaces a name your application set. Exclude that Activity with the resolver, or pass `null` to `setScreenTrackingStrategy` to turn off Activity detection. Recorder calls after `agent.close()` have no effect.
+The current screen is a single process-wide name, and the most recent call from EDOT or your application sets it. Recorder calls after `agent.close()` have no effect.
 
-For Compose navigation, set each destination's route as the current screen. A destination change happens before the destination draws, so the example records names without loads:
+Resuming a tracked Activity overwrites a destination name you set manually. In a mixed app, exclude the host Activity with the resolver shown above. In a Compose-only app, turn off Activity detection when you build the agent:
+
+```kotlin
+val agent = ElasticApmAgent.builder(application)
+    // ...
+    .setScreenTrackingStrategy(null)
+    .build()
+```
+
+For Compose navigation, use a route template such as `orders/{id}` instead of `orders/123` so all orders appear under one screen name. A destination change happens before the destination draws, so the example records names without loads:
 
 ```kotlin
 import androidx.compose.runtime.Composable

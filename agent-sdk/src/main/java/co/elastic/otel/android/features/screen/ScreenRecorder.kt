@@ -25,7 +25,10 @@ import androidx.annotation.CheckResult
  * Calls after the owning agent closes have no effect.
  */
 interface ScreenRecorder {
-    /** Makes [name] current and replaces any open load. End the returned handle after drawing. */
+    /**
+     * Makes [name] current and replaces any open load. Call [ScreenLoad.end] after drawing
+     * to avoid attaching unrelated spans to this load.
+     */
     @CheckResult(suggest = "#setCurrentScreen(String)")
     fun startScreenLoad(name: String): ScreenLoad
 

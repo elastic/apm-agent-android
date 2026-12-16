@@ -53,7 +53,8 @@ internal object CurrentScreen {
     }
 
     fun start(name: String, owner: DefaultScreenRecorder, clock: Clock): ScreenLoad? {
-        // A span processor can start another load or change the screen before startSpan returns.
+        // While startSpan runs, a newer start supersedes this load at its own start time.
+        // A name change alone wins the name but still lets this load become the parent.
         val start = synchronized(lock) {
             if (owner.closed.get()) return null
             val next = PendingLoad(clock.nanoTime(), clock.now())
@@ -109,11 +110,13 @@ internal object CurrentScreen {
         }
 
         override fun end() {
-            synchronized(lock) {
+            val endedAt = synchronized(lock) {
                 if (state.load !== this) return
+                val now = clock.nanoTime()
                 state = state.copy(load = null)
+                now
             }
-            finish()
+            finish(endedAt)
         }
     }
 }

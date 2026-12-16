@@ -18,15 +18,15 @@
  */
 package co.elastic.otel.android.internal.attributes
 
-import co.elastic.otel.android.internal.features.screen.CurrentScreen
-import io.opentelemetry.semconv.incubating.AppIncubatingAttributes
 import co.elastic.otel.android.features.session.SessionProvider
 import co.elastic.otel.android.interceptor.Interceptor
+import co.elastic.otel.android.internal.features.screen.CurrentScreen
 import co.elastic.otel.android.internal.services.ServiceManager
 import co.elastic.otel.android.internal.services.network.NetworkService
 import co.elastic.otel.android.internal.services.network.data.NetworkType
 import io.opentelemetry.api.common.AttributeKey
 import io.opentelemetry.api.common.Attributes
+import io.opentelemetry.semconv.incubating.AppIncubatingAttributes
 import io.opentelemetry.semconv.incubating.NetworkIncubatingAttributes
 
 /**

@@ -31,7 +31,7 @@ import java.io.Closeable
 import java.util.IdentityHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** Records each created Activity as a screen, resolving its name once on the main thread. */
+/** Resolves each created Activity once on the main thread. A null result or exception excludes it. */
 class ActivityScreenTrackingStrategy @JvmOverloads constructor(
     private val application: Application,
     private val resolver: ScreenResolver<Activity> = ScreenResolver { it.javaClass.simpleName }
@@ -54,7 +54,11 @@ class ActivityScreenTrackingStrategy @JvmOverloads constructor(
 
         override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
             if (closed.get()) return
-            val name = resolver.resolve(activity) ?: return
+            val name = try {
+                resolver.resolve(activity)
+            } catch (_: Exception) {
+                null
+            } ?: return
             entries[activity] = Entry(name, recorder.startScreenLoad(name))
         }
 

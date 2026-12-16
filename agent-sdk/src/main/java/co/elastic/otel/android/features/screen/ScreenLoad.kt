@@ -18,6 +18,7 @@
  */
 package co.elastic.otel.android.features.screen
 
+/** Call [end] after drawing. An open load can become the parent of unrelated spans. */
 interface ScreenLoad {
     /** Ends this load from any thread. Repeated calls have no effect. */
     fun end()

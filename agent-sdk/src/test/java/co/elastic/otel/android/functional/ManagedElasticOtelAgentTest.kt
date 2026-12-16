@@ -1025,6 +1025,5 @@ class ManagedElasticOtelAgentTest {
         }
     }
 
-    private fun getApplicationLogs() = inMemoryExporters.getFinishedLogRecords()
-        .filter { it.eventName != SessionIncubatingEvents.SESSION_START }
+    private fun getApplicationLogs() = inMemoryExporters.getApplicationLogs()
 }

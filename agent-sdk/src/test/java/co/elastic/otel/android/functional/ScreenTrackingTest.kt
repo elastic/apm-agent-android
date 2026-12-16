@@ -142,7 +142,7 @@ class ScreenTrackingTest {
         assertThat(spans.getValue("before").attributes.get(screenName)).isNull()
         assertThat(spans.getValue("earlier").attributes.get(screenName)).isEqualTo("Home")
         assertThat(spans.getValue("later").attributes.get(screenName)).isEqualTo("Details")
-        assertThat(exporters.getFinishedLogRecords().map { it.attributes.get(screenName) })
+        assertThat(exporters.getApplicationLogs().map { it.attributes.get(screenName) })
             .containsExactly(null, "Home", "Details")
     }
     @Test
@@ -343,7 +343,7 @@ class ScreenTrackingTest {
         drawFrames()
         emitLog()
         assertThat(exportedSpans.map { it.attributes.get(screenName) }).containsExactly("HomeActivity", "DetailsActivity")
-        assertThat(exporters.getFinishedLogRecords().map { it.attributes.get(screenName) }).containsExactly("DetailsActivity", "HomeActivity")
+        assertThat(exporters.getApplicationLogs().map { it.attributes.get(screenName) }).containsExactly("DetailsActivity", "HomeActivity")
         home.recreate().visible()
         drawFrames()
         assertThat(exportedSpans.map { it.attributes.get(screenName) }).containsExactly("HomeActivity", "DetailsActivity", "HomeActivity")
@@ -375,7 +375,7 @@ class ScreenTrackingTest {
         drawFrames()
         emitLog()
         assertThat(exportedSpans.map { it.attributes.get(screenName) }).containsExactly("Home")
-        assertThat(exporters.getFinishedLogRecords().single().attributes.get(screenName)).isEqualTo("Home")
+        assertThat(exporters.getApplicationLogs().single().attributes.get(screenName)).isEqualTo("Home")
         excluded.pause().stop().destroy()
         home.restart().start().resume().visible()
         drawFrames()
@@ -395,7 +395,7 @@ class ScreenTrackingTest {
         drawFrames()
         emitLog()
         skipped.pause().stop().destroy()
-        assertThat(exporters.getFinishedLogRecords().single().attributes.get(screenName)).isEqualTo("Previous")
+        assertThat(exporters.getApplicationLogs().single().attributes.get(screenName)).isEqualTo("Previous")
         assertThat(exportedSpans).isEmpty()
         previous.end()
 
@@ -413,12 +413,12 @@ class ScreenTrackingTest {
         drawFrames()
         emitLog()
         assertThat(exportedSpans).isEmpty()
-        assertThat(exporters.getFinishedLogRecords().single().attributes.get(screenName)).isNull()
+        assertThat(exporters.getApplicationLogs().single().attributes.get(screenName)).isNull()
         val load = agent.getScreenRecorder().startScreenLoad("Compose destination")
         emitLog()
         load.end()
         assertThat(exportedSpans.single().attributes.get(screenName)).isEqualTo("Compose destination")
-        assertThat(exporters.getFinishedLogRecords().last().attributes.get(screenName)).isEqualTo("Compose destination")
+        assertThat(exporters.getApplicationLogs().last().attributes.get(screenName)).isEqualTo("Compose destination")
         activity.pause().stop().destroy()
     }
 
@@ -433,7 +433,7 @@ class ScreenTrackingTest {
         })
         emitLog()
         assertThat(exportedSpans.single().attributes.get(screenName)).isEqualTo("Custom")
-        assertThat(exporters.getFinishedLogRecords().single().attributes.get(screenName)).isEqualTo("Custom")
+        assertThat(exporters.getApplicationLogs().single().attributes.get(screenName)).isEqualTo("Custom")
         agent.close()
         agent.close()
         assertThat(closes).isEqualTo(1)
@@ -510,7 +510,7 @@ class ScreenTrackingTest {
         assertThat(exportedSpans.map { it.name }).containsExactly("fresh")
         assertThat(exportedSpans.single().attributes.get(screenName)).isNull()
         assertThat(exportedSpans.single().parentSpanContext.isValid).isFalse()
-        assertThat(exporters.getFinishedLogRecords().map { it.attributes.get(screenName) }).containsExactly(null, null, "Fresh")
+        assertThat(exporters.getApplicationLogs().map { it.attributes.get(screenName) }).containsExactly(null, null, "Fresh")
     }
 
     @Test
@@ -532,7 +532,7 @@ class ScreenTrackingTest {
         assertThat(exportedSpans.single().name).isEqualTo("elastic.app.screen.load")
         assertThat(exportedSpans.single().attributes.get(screenName)).isEqualTo("WindowFeatureActivity")
         emitLog()
-        assertThat(exporters.getFinishedLogRecords().last().attributes.get(screenName)).isEqualTo("WindowFeatureActivity")
+        assertThat(exporters.getApplicationLogs().last().attributes.get(screenName)).isEqualTo("WindowFeatureActivity")
         agent.getOpenTelemetry().getTracer("screen-test").spanBuilder("after-draw").startSpan().end()
         assertThat(exportedSpans.last().parentSpanContext.isValid).isFalse()
         activity.pause().stop().destroy()

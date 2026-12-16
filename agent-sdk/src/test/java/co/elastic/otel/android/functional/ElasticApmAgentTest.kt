@@ -41,7 +41,6 @@ import io.opentelemetry.api.common.AttributeKey
 import io.opentelemetry.api.common.Attributes
 import io.opentelemetry.sdk.common.CompletableResultCode
 import io.opentelemetry.sdk.testing.assertj.OpenTelemetryAssertions.assertThat
-import io.opentelemetry.semconv.incubating.SessionIncubatingEvents
 import java.time.Duration
 import java.util.Optional
 import java.util.concurrent.TimeUnit
@@ -1020,6 +1019,5 @@ class ElasticApmAgentTest {
         val sessionSampleRate: Double? = null
     )
 
-    private fun getApplicationLogs() = inMemoryExporters.getFinishedLogRecords()
-        .filter { it.eventName != SessionIncubatingEvents.SESSION_START }
+    private fun getApplicationLogs() = inMemoryExporters.getApplicationLogs()
 }

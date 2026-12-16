@@ -84,11 +84,11 @@ For [distributed tracing](#distributed-tracing) to work properly, your applicati
 
 ### Sessions [sessions]
 
-A session groups telemetry data within a time frame when your application is active by adding a `session.id` attribute to all the spans and logs that come out of your application. This helps limit the volume of data you need to look at when investigating the steps that led to an error within your app. It can also give you insight into the common actions performed on each use.
+A session groups telemetry data within a time frame when your application is active by adding a `session.id` attribute to the spans and logs that come out of your application. This helps limit the volume of data you need to look at when investigating the steps that led to an error within your app. It can also give you insight into the common actions performed on each use.
 
 A session is created when no previous session exists or when the previous one has expired. Sessions expire after 30 minutes of inactivity. If there's constant activity on an app, the session will live up to a maximum of 4 hours.
 
-{applies_to}`edot_android: ga 1.12.0` When a new session starts, EDOT Android sends a `session.start` log event with the new `session.id`. When the new session follows an earlier one, the event and every span and log in the new session also carry the earlier session's ID as `session.previous_id`, so you can connect consecutive sessions from the same installation.
+{applies_to}`edot_android: ga 1.12.0` When a new session starts, EDOT Android sends a `session.start` log event with the new `session.id`. When the new session follows an earlier one, the event and the spans and logs in the new session also carry the earlier session's ID as `session.previous_id`, so you can connect consecutive sessions from the same installation. If a span or log already has a `session.id`, for example one your app sets, EDOT Android keeps it, adds no `session.previous_id` to it, and doesn't count it as session activity.
 
 ### Dynamic configuration [dynamic-configuration]
 

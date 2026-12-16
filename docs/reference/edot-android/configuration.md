@@ -175,6 +175,8 @@ class MyApp : android.app.Application {
 
 EDOT Android creates a [resource](https://opentelemetry.io/docs/specs/otel/overview/#resources) for your signals, which is a set of static global attributes. These attributes help {{kib}} properly display your application's data.
 
+{applies_to}`edot_android: ga 1.12.0` The resource identifies EDOT Android with `telemetry.distro.name` set to `elastic` and `telemetry.distro.version` set to the EDOT Android version. The `telemetry.sdk.name`, `telemetry.sdk.language`, and `telemetry.sdk.version` attributes describe the OpenTelemetry Java SDK that EDOT Android is built on.
+
 You can intercept these resources and read or modify them as shown in the following example.
 
 ```kotlin

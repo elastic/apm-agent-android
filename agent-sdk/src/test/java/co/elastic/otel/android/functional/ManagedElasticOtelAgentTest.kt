@@ -612,6 +612,8 @@ class ManagedElasticOtelAgentTest {
         val currentTime = AtomicLong(12345)
         val systemTimeProvider = spyk(SystemTimeProvider())
         val bufferSize = 10
+        // The session.start event occupies the first slot in the log buffer.
+        val applicationLogCount = bufferSize - 1
         every { systemTimeProvider.getCurrentTimeMillis() }.answers {
             currentTime.get()
         }
@@ -629,6 +631,8 @@ class ManagedElasticOtelAgentTest {
 
         repeat(bufferSize) {
             sendSpan()
+        }
+        repeat(applicationLogCount) {
             sendLog()
         }
 
@@ -647,7 +651,8 @@ class ManagedElasticOtelAgentTest {
 
         assertThat(waitTimeMillis).isLessThan(1000)
         assertThat(inMemoryExporters.getFinishedSpans()).hasSize(bufferSize + 1)
-        assertThat(getApplicationLogs()).hasSize(bufferSize + 1)
+        assertThat(inMemoryExporters.getFinishedLogRecords()).hasSize(bufferSize + 1)
+        assertThat(getApplicationLogs()).hasSize(applicationLogCount + 1)
         val spanData = inMemoryExporters.getFinishedSpans().first()
         assertThat(spanData).startsAt(
             currentTime.get() * 1_000_000

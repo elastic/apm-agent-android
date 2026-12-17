@@ -1,5 +1,5 @@
-*.md @elastic/ingest-docs @elastic/obs-signals-traces-team 
-/docs/ @elastic/ingest-docs @elastic/obs-signals-traces-team 
+*.md @elastic/ingest-docs @elastic/obs-signals-traces-team @elastic/obs-signals-rum-team
+/docs/ @elastic/ingest-docs @elastic/obs-signals-traces-team @elastic/obs-signals-rum-team
 
 /.github/actions @elastic/observablt-ci
 /.github/workflows @elastic/observablt-ci

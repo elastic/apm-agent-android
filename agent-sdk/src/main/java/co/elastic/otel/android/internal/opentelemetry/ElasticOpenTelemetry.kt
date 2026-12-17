@@ -25,6 +25,8 @@ import co.elastic.otel.android.features.session.SessionProvider
 import co.elastic.otel.android.interceptor.Interceptor
 import co.elastic.otel.android.internal.attributes.CommonAttributesInterceptor
 import co.elastic.otel.android.internal.attributes.SpanAttributesInterceptor
+import co.elastic.otel.android.internal.features.screen.DefaultScreenRecorder
+import co.elastic.otel.android.internal.features.screen.ScreenParentingOpenTelemetry
 import co.elastic.otel.android.internal.opentelemetry.processors.DefaultProcessorFactory
 import co.elastic.otel.android.internal.opentelemetry.processors.logs.LogRecordAttributesProcessor
 import co.elastic.otel.android.internal.opentelemetry.processors.spans.SpanAttributesProcessor
@@ -67,6 +69,9 @@ class ElasticOpenTelemetry private constructor(
     val deploymentEnvironment: String?,
     val clock: Clock
 ) {
+
+    internal val screenRecorder = DefaultScreenRecorder(sdk, clock)
+    internal val api = ScreenParentingOpenTelemetry(sdk)
 
     internal class Builder {
         private var serviceName: String = "unknown"
@@ -154,7 +159,7 @@ class ElasticOpenTelemetry private constructor(
             }
             val finalProcessorFactory = processorFactory
                 ?: DefaultProcessorFactory(serviceManager.getBackgroundWorkService())
-            val resourceBuilder = Resource.builder()
+            val resourceBuilder = Resource.getDefault().toBuilder()
                 .put("data_stream.dataset", "android")
                 .put(ServiceAttributes.SERVICE_NAME, serviceName)
                 .put(
@@ -180,9 +185,9 @@ class ElasticOpenTelemetry private constructor(
                     ProcessIncubatingAttributes.PROCESS_RUNTIME_VERSION,
                     System.getProperty("java.vm.version")
                 )
-                .put(TelemetryAttributes.TELEMETRY_SDK_NAME, "android")
-                .put(TelemetryAttributes.TELEMETRY_SDK_VERSION, BuildConfig.APM_AGENT_VERSION)
-                .put(TelemetryAttributes.TELEMETRY_SDK_LANGUAGE, "java")
+                .put(TelemetryAttributes.TELEMETRY_DISTRO_NAME, "elastic")
+                .put(TelemetryAttributes.TELEMETRY_DISTRO_VERSION, BuildConfig.APM_AGENT_VERSION)
+                .put(AttributeKey.stringKey("agent.name"), "android/java")
             serviceManager.getAppInfoService().getBuildId()?.let {
                 resourceBuilder.put(AttributeKey.stringKey("app.build_id"), it)
             }

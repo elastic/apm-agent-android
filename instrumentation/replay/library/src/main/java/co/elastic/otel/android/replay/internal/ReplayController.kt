@@ -1,0 +1,516 @@
+/*
+ * Licensed to Elasticsearch B.V. under one or more contributor
+ * license agreements. See the NOTICE file distributed with
+ * this work for additional information regarding copyright
+ * ownership. Elasticsearch B.V. licenses this file to you under
+ * the Apache License, Version 2.0 (the "License"); you may
+ * not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *	http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package co.elastic.otel.android.replay.internal
+
+import android.app.ActivityManager
+import android.app.Application
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import android.view.View
+import android.view.Window
+import co.elastic.otel.android.common.internal.logging.Elog
+import co.elastic.otel.android.instrumentation.internal.SessionObserver
+import co.elastic.otel.android.replay.ReplayConfiguration
+import co.elastic.otel.android.replay.internal.capture.CapturedFrame
+import co.elastic.otel.android.replay.internal.capture.FrameCapturer
+import co.elastic.otel.android.replay.internal.export.ReplayLogEmitter
+import co.elastic.otel.android.replay.internal.sink.Mp4VideoSink
+import co.elastic.otel.android.replay.internal.sink.ReplaySink
+import co.elastic.otel.android.replay.internal.window.TouchPoint
+import co.elastic.otel.android.replay.internal.window.WindowWatcher
+import io.opentelemetry.api.OpenTelemetry
+import java.io.Closeable
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * This class is internal and is hence not for public use. Its APIs are unstable and can change at
+ * any time.
+ */
+internal class ReplayController(
+    private val application: Application,
+    private val openTelemetry: OpenTelemetry,
+    private val sessionObserver: SessionObserver?,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val segmentIdGenerator: () -> String = { UUID.randomUUID().toString() },
+    private val sinkFactory: ((ReplayConfiguration, ReplayLogEmitter) -> ReplaySink)? = null,
+    private val apiLevelProvider: () -> Int = { Build.VERSION.SDK_INT },
+) : Closeable {
+
+    private val logger = Elog.getLogger()
+    private val lock = Any()
+    private val closed = AtomicBoolean(false)
+
+    private var config: ReplayConfiguration = ReplayConfiguration.disabled()
+    private var manuallyPaused: Boolean = false
+    private var inForeground: Boolean = true
+    private var active: Boolean = false
+    private var recordingGeneration: Long = 1L
+
+    private var currentSessionId: String? = null
+    private var currentSegmentId: String? = null
+    private var sessionSampled: Boolean = false
+
+    private var workerThread: HandlerThread? = null
+    private var workerHandler: Handler? = null
+    private var emitter: ReplayLogEmitter? = null
+    private var sink: ReplaySink? = null
+    private var screenNameTracker: ScreenNameTracker? = null
+    private var windowWatcher: WindowWatcher? = null
+    private var frameCapturer: FrameCapturer? = null
+    private var sessionSubscription: Closeable? = null
+
+    fun updateConfiguration(newConfig: ReplayConfiguration) {
+        if (closed.get()) {
+            return
+        }
+        // Query sessionObserver outside controller lock to prevent lock-order inversion with SessionManager.
+        val observedSessionId = if (newConfig.enabled && isApiSupported()) {
+            sessionObserver?.getCurrentSessionId()
+        } else {
+            null
+        }
+
+        var startedNow = false
+        var pendingTeardown: TeardownHandle? = null
+        synchronized(lock) {
+            if (closed.get()) {
+                return
+            }
+            val wasEnabled = config.enabled
+            val previousConfig = config
+            val sinkConfigChanged = config.maxChunkBytes != newConfig.maxChunkBytes ||
+                config.videoBitRate != newConfig.videoBitRate ||
+                config.segmentDurationMs != newConfig.segmentDurationMs
+            config = newConfig
+
+            if (!newConfig.enabled) {
+                if (wasEnabled) {
+                    pendingTeardown = teardownLocked()
+                }
+            } else if (!isApiSupported()) {
+                logger.debug(
+                    "Session replay requires API 26+; staying inactive on API {}",
+                    apiLevelProvider(),
+                )
+                if (wasEnabled) {
+                    pendingTeardown = teardownLocked()
+                }
+            } else if (!active) {
+                startLocked(newConfig, observedSessionId)
+                startedNow = true
+            } else if (sinkConfigChanged) {
+                pendingTeardown = teardownLocked()
+                startLocked(newConfig, observedSessionId)
+                startedNow = true
+            } else {
+                if (previousConfig != newConfig) {
+                    recordingGeneration++
+                }
+                frameCapturer?.updateConfiguration(newConfig)
+                val sessionId = observedSessionId ?: currentSessionId
+                val shouldSampleNow = ReplaySampler.shouldSample(sessionId, newConfig.sampleRate)
+                if (shouldSampleNow != sessionSampled) {
+                    beginSessionSegmentLocked(sessionId, force = true)
+                }
+            }
+        }
+
+        awaitTeardown(pendingTeardown)
+
+        if (startedNow && !closed.get()) {
+            val latestSessionId = sessionObserver?.getCurrentSessionId()
+            if (latestSessionId != null && latestSessionId != observedSessionId) {
+                onSessionRotated(latestSessionId)
+            }
+        }
+    }
+
+    fun setManualScreenName(screenName: String?) {
+        synchronized(lock) {
+            screenNameTracker?.setManualScreenName(screenName)
+        }
+    }
+
+    fun pause() {
+        synchronized(lock) {
+            manuallyPaused = true
+            recordingGeneration++
+            frameCapturer?.pause()
+            postToWorkerLocked { sink?.flush() }
+        }
+    }
+
+    fun resume() {
+        synchronized(lock) {
+            manuallyPaused = false
+            if (active && sessionSampled && inForeground) {
+                recordingGeneration++
+                frameCapturer?.resume()
+            }
+        }
+    }
+
+    fun flush() {
+        val handler: Handler?
+        val currentSink: ReplaySink?
+        synchronized(lock) {
+            handler = workerHandler
+            currentSink = sink
+        }
+        if (handler == null || currentSink == null) {
+            return
+        }
+        if (Looper.myLooper() == handler.looper) {
+            currentSink.flush()
+            return
+        }
+        val latch = CountDownLatch(1)
+        if (handler.post {
+                try {
+                    currentSink.flush()
+                } finally {
+                    latch.countDown()
+                }
+            }
+        ) {
+            try {
+                latch.await(FLUSH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+    }
+
+    fun isRecording(): Boolean {
+        synchronized(lock) {
+            return active && sessionSampled && !manuallyPaused && inForeground
+        }
+    }
+
+    internal fun getCurrentSegmentId(): String? = synchronized(lock) { currentSegmentId }
+
+    internal fun getRecordingGeneration(): Long = synchronized(lock) { recordingGeneration }
+
+    internal fun handleFrame(frame: CapturedFrame) {
+        val targetSink: ReplaySink?
+        val handler: Handler?
+        synchronized(lock) {
+            if (!active || !sessionSampled || manuallyPaused || !inForeground ||
+                (frame.captureGeneration != 0L && frame.captureGeneration != recordingGeneration)
+            ) {
+                frame.bitmap.recycle()
+                return
+            }
+            targetSink = sink
+            handler = workerHandler
+        }
+        if (targetSink == null || handler == null) {
+            frame.bitmap.recycle()
+            return
+        }
+        if (Looper.myLooper() == handler.looper) {
+            targetSink.onFrame(frame)
+        } else if (!handler.post { targetSink.onFrame(frame) }) {
+            frame.bitmap.recycle()
+        }
+    }
+
+    internal fun handleTouch(touch: TouchPoint) {
+        val targetSink: ReplaySink?
+        val handler: Handler?
+        val screen: String?
+        val scale: Float
+        synchronized(lock) {
+            if (!active || !sessionSampled || manuallyPaused || !inForeground) {
+                return
+            }
+            targetSink = sink
+            handler = workerHandler
+            screen = screenNameTracker?.getScreenName()
+            scale = config.scale
+        }
+        if (targetSink != null && handler != null) {
+            handler.post {
+                targetSink.onTouch(touch, screen, scale)
+            }
+        }
+    }
+
+    internal fun onSessionRotated(newSessionId: String?) {
+        synchronized(lock) {
+            if (!active) {
+                return
+            }
+            beginSessionSegmentLocked(newSessionId)
+        }
+    }
+
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) {
+            return
+        }
+        val pendingTeardown = synchronized(lock) {
+            teardownLocked()
+        }
+        awaitTeardown(pendingTeardown)
+    }
+
+    private fun startLocked(activeConfig: ReplayConfiguration, initialSessionId: String?) {
+        val thread = HandlerThread("elastic-replay-worker").apply { start() }
+        val handler = Handler(thread.looper)
+        val logEmitter = ReplayLogEmitter.create(openTelemetry, activeConfig.maxChunkBytes)
+        val activeSink = sinkFactory?.invoke(activeConfig, logEmitter)
+            ?: createDefaultSink(activeConfig, logEmitter, handler)
+
+        val watcher = WindowWatcher(
+            onDraw = { frameCapturer?.markDirty() },
+            onTouch = { touch -> handleTouch(touch) },
+        )
+        val tracker = ScreenNameTracker(
+            application = application,
+            onForegroundChanged = { foreground -> onForegroundChanged(foreground) },
+            onActivityWindowResumed = { decorView, window ->
+                watcher.watchRootView(decorView, window)
+                frameCapturer?.markDirty()
+            },
+        )
+        val capturer = FrameCapturer(
+            workerHandler = handler,
+            rootWindowProvider = { resolveCaptureTarget(watcher, tracker) },
+            screenNameProvider = { tracker.getScreenName() },
+            onFrameCaptured = { frame -> handleFrame(frame) },
+            clockMs = clockMs,
+            recordingGenerationProvider = { getRecordingGeneration() },
+        )
+
+        workerThread = thread
+        workerHandler = handler
+        emitter = logEmitter
+        sink = activeSink
+        windowWatcher = watcher
+        screenNameTracker = tracker
+        frameCapturer = capturer
+        active = true
+
+        tracker.start()
+        watcher.start()
+        inForeground = detectCurrentForegroundState(watcher, tracker)
+
+        sessionSubscription = sessionObserver?.addSessionRotationListener { rotatedSessionId ->
+            onSessionRotated(rotatedSessionId)
+        }
+
+        beginSessionSegmentLocked(initialSessionId)
+        capturer.start(activeConfig)
+        if (!sessionSampled || manuallyPaused || !inForeground) {
+            capturer.pause()
+        }
+    }
+
+    private fun beginSessionSegmentLocked(sessionId: String?, force: Boolean = false) {
+        val activeSink = sink
+        val activeEmitter = emitter
+        val effectiveSessionId = sessionId ?: segmentIdGenerator()
+        if (!force && effectiveSessionId == currentSessionId) {
+            return
+        }
+        recordingGeneration++
+        currentSessionId = effectiveSessionId
+        sessionSampled = ReplaySampler.shouldSample(effectiveSessionId, config.sampleRate)
+        frameCapturer?.resetDedupState()
+
+        if (!sessionSampled) {
+            currentSegmentId = null
+            frameCapturer?.pause()
+            postToWorkerLocked { activeSink?.flush() }
+            return
+        }
+
+        val newSegmentId = segmentIdGenerator()
+        currentSegmentId = newSegmentId
+        val screenName = screenNameTracker?.getScreenName()
+        val timestampMs = clockMs()
+
+        postToWorkerLocked {
+            activeSink?.flush()
+            activeSink?.startSegment(effectiveSessionId, newSegmentId)
+            if (activeSink != null && activeEmitter != null) {
+                activeEmitter.emitStart(
+                    sessionId = effectiveSessionId,
+                    segmentId = newSegmentId,
+                    format = activeSink.format,
+                    trigger = ReplayLogEmitter.TRIGGER_SAMPLED,
+                    screenName = screenName,
+                    timestampMs = timestampMs,
+                )
+            }
+        }
+
+        if (!manuallyPaused && inForeground) {
+            frameCapturer?.resume()
+        }
+    }
+
+    private fun onForegroundChanged(foreground: Boolean) {
+        synchronized(lock) {
+            inForeground = foreground
+            if (!active) {
+                return
+            }
+            if (!foreground) {
+                recordingGeneration++
+                frameCapturer?.pause()
+                postToWorkerLocked { sink?.flush() }
+            } else if (sessionSampled && !manuallyPaused) {
+                recordingGeneration++
+                frameCapturer?.resume()
+            }
+        }
+    }
+
+    private fun resolveCaptureTarget(
+        watcher: WindowWatcher,
+        tracker: ScreenNameTracker,
+    ): Pair<View, Window>? {
+        val roots = watcher.getActiveRootViews()
+        for (i in roots.size - 1 downTo 0) {
+            val root = roots[i]
+            if (root.visibility == View.VISIBLE && root.isAttachedToWindow && root.width > 0 && root.height > 0) {
+                val window = watcher.getWindow(root)
+                if (window != null) {
+                    return root to window
+                }
+            }
+        }
+        return tracker.getResumedActivityWindow()
+    }
+
+    private fun createDefaultSink(
+        activeConfig: ReplayConfiguration,
+        logEmitter: ReplayLogEmitter,
+        scheduler: Handler,
+    ): ReplaySink {
+        return Mp4VideoSink(
+            cacheDir = application.cacheDir,
+            emitter = logEmitter,
+            config = activeConfig,
+            apiLevelProvider = apiLevelProvider,
+            scheduler = scheduler,
+            clockMs = clockMs,
+        )
+    }
+
+    private fun detectCurrentForegroundState(
+        watcher: WindowWatcher,
+        tracker: ScreenNameTracker,
+    ): Boolean {
+        if (tracker.isInForeground()) {
+            return true
+        }
+        if (watcher.getActiveRootViews().any { it.visibility == View.VISIBLE && it.isAttachedToWindow }) {
+            return true
+        }
+        return try {
+            val processInfo = ActivityManager.RunningAppProcessInfo()
+            ActivityManager.getMyMemoryState(processInfo)
+            processInfo.importance == 0 ||
+                processInfo.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
+    private fun isApiSupported(): Boolean = apiLevelProvider() >= Build.VERSION_CODES.O
+
+    private fun postToWorkerLocked(action: () -> Unit) {
+        workerHandler?.post(action)
+    }
+
+    private data class TeardownHandle(
+        val closingSink: ReplaySink?,
+        val handler: Handler?,
+        val thread: HandlerThread?,
+    )
+
+    private fun teardownLocked(): TeardownHandle {
+        active = false
+        sessionSampled = false
+        recordingGeneration++
+        currentSegmentId = null
+        currentSessionId = null
+
+        sessionSubscription?.close()
+        sessionSubscription = null
+
+        frameCapturer?.close()
+        frameCapturer = null
+
+        windowWatcher?.close()
+        windowWatcher = null
+
+        screenNameTracker?.close()
+        screenNameTracker = null
+
+        val handle = TeardownHandle(
+            closingSink = sink,
+            handler = workerHandler,
+            thread = workerThread,
+        )
+        sink = null
+        emitter = null
+        workerHandler = null
+        workerThread = null
+        return handle
+    }
+
+    private fun awaitTeardown(handle: TeardownHandle?) {
+        if (handle == null) {
+            return
+        }
+        val closingSink = handle.closingSink
+        val handler = handle.handler
+        if (closingSink != null && handler != null) {
+            val latch = CountDownLatch(1)
+            if (handler.post {
+                    try {
+                        closingSink.close()
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+            ) {
+                try {
+                    latch.await(FLUSH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
+        }
+        handle.thread?.quitSafely()
+    }
+
+    companion object {
+        private const val FLUSH_TIMEOUT_MS = 2_000L
+    }
+}

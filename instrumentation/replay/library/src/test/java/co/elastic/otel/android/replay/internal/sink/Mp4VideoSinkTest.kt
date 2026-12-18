@@ -1,0 +1,235 @@
+/*
+ * Licensed to Elasticsearch B.V. under one or more contributor
+ * license agreements. See the NOTICE file distributed with
+ * this work for additional information regarding copyright
+ * ownership. Elasticsearch B.V. licenses this file to you under
+ * the Apache License, Version 2.0 (the "License"); you may
+ * not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *	http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package co.elastic.otel.android.replay.internal.sink
+
+import android.graphics.Bitmap
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
+import android.util.Base64
+import co.elastic.otel.android.replay.ReplayConfiguration
+import co.elastic.otel.android.replay.internal.capture.CapturedFrame
+import co.elastic.otel.android.replay.internal.export.ReplayLogEmitter
+import io.opentelemetry.sdk.OpenTelemetrySdk
+import io.opentelemetry.sdk.logs.SdkLoggerProvider
+import io.opentelemetry.sdk.logs.export.SimpleLogRecordProcessor
+import io.opentelemetry.sdk.testing.exporter.InMemoryLogRecordExporter
+import java.io.File
+import org.assertj.core.api.Assertions.assertThat
+import org.json.JSONObject
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+
+@RunWith(RobolectricTestRunner::class)
+class Mp4VideoSinkTest {
+
+    private class FakeVideoSegmentEncoder(
+        override val outputFile: File,
+        override val width: Int,
+        override val height: Int,
+    ) : VideoSegmentEncoder {
+        override var frameCount: Int = 0
+            private set
+        var closed: Boolean = false
+            private set
+
+        override fun encodeFrame(bitmap: Bitmap, presentationTimeUs: Long) {
+            frameCount++
+        }
+
+        override fun finish(): Boolean {
+            outputFile.writeBytes("FAKE_MP4_BYTES_$frameCount".toByteArray())
+            closed = true
+            return true
+        }
+
+        override fun close() {
+            closed = true
+        }
+    }
+
+    @Test
+    fun `OEM workarounds pick software AVC over Exynos and software canvas on affected devices`() {
+        assertThat(
+            CleanRoomH264Encoder.pickEncoderFromNames(
+                listOf("c2.exynos.h264.encoder", "c2.android.avc.encoder"),
+            ),
+        ).isEqualTo("c2.android.avc.encoder")
+
+        assertThat(
+            CleanRoomH264Encoder.pickEncoderFromNames(
+                listOf("c2.exynos.h264.encoder", "OMX.google.h264.encoder"),
+            ),
+        ).isEqualTo("OMX.google.h264.encoder")
+
+        assertThat(
+            CleanRoomH264Encoder.pickEncoderFromNames(
+                listOf("c2.qti.avc.encoder", "c2.android.avc.encoder"),
+            ),
+        ).isNull()
+
+        assertThat(CleanRoomH264Encoder.shouldUseSoftwareCanvas(manufacturer = "Xiaomi")).isTrue()
+        assertThat(CleanRoomH264Encoder.shouldUseSoftwareCanvas(manufacturer = "motorola")).isTrue()
+        assertThat(CleanRoomH264Encoder.shouldUseSoftwareCanvas(hardware = "ums9230")).isTrue()
+        assertThat(CleanRoomH264Encoder.shouldUseSoftwareCanvas(hardware = "ranchu")).isTrue()
+        assertThat(
+            CleanRoomH264Encoder.shouldUseSoftwareCanvas(
+                manufacturer = "Google",
+                brand = "google",
+                model = "Pixel 8",
+                hardware = "shiba",
+                fingerprint = "google/shiba/shiba:15",
+            ),
+        ).isFalse()
+    }
+
+    @Test
+    fun `encodes MP4 segments, rotates on duration, emits base64 envelope, and deletes temp files`() {
+        val exporter = InMemoryLogRecordExporter.create()
+        val otel = OpenTelemetrySdk.builder()
+            .setLoggerProvider(
+                SdkLoggerProvider.builder()
+                    .addLogRecordProcessor(SimpleLogRecordProcessor.create(exporter))
+                    .build(),
+            )
+            .build()
+        val emitter = ReplayLogEmitter.create(otel, maxChunkBytes = 262_144)
+        val createdFiles = mutableListOf<File>()
+        val cacheDir = File(RuntimeEnvironment.getApplication().cacheDir, "mp4-sink-test")
+
+        val sink = Mp4VideoSink(
+            cacheDir = cacheDir,
+            emitter = emitter,
+            config = ReplayConfiguration(
+                enabled = true,
+                segmentDurationMs = 5_000L,
+            ),
+            encoderFactory = { file, w, h, _, _ ->
+                createdFiles.add(file)
+                FakeVideoSegmentEncoder(file, w, h)
+            },
+            apiLevelProvider = { 33 },
+        )
+
+        sink.startSegment(sessionId = "sess-mp4", segmentId = "seg-mp4-1")
+        sink.onFrame(
+            CapturedFrame(
+                bitmap = Bitmap.createBitmap(180, 320, Bitmap.Config.ARGB_8888),
+                timestampMs = 1_000L,
+                sourceWidth = 360,
+                sourceHeight = 640,
+                screenName = "FeedActivity",
+            ),
+        )
+        // Still under 5s -> not emitted yet.
+        assertThat(exporter.finishedLogRecordItems).isEmpty()
+
+        // Cross 5s boundary -> segment 1 finalized and emitted.
+        sink.onFrame(
+            CapturedFrame(
+                bitmap = Bitmap.createBitmap(180, 320, Bitmap.Config.ARGB_8888),
+                timestampMs = 6_000L,
+                sourceWidth = 360,
+                sourceHeight = 640,
+                screenName = "FeedActivity",
+            ),
+        )
+        assertThat(exporter.finishedLogRecordItems).hasSize(1)
+        val record = exporter.finishedLogRecordItems.first()
+        assertThat(record.attributes.get(ReplayLogEmitter.ATTR_FORMAT)).isEqualTo("mp4/h264")
+        assertThat(record.attributes.get(ReplayLogEmitter.ATTR_EVENT_TYPE)).isEqualTo(5L)
+        assertThat(record.attributes.get(ReplayLogEmitter.ATTR_SEQUENCE)).isEqualTo(0L)
+
+        val json = JSONObject(record.bodyValue!!.asString())
+        val payload = json.getJSONObject("data").getJSONObject("payload")
+        assertThat(payload.getString("mime")).isEqualTo("video/mp4")
+        assertThat(payload.getInt("frameCount")).isEqualTo(2)
+        val decoded = String(Base64.decode(payload.getString("data"), Base64.NO_WRAP))
+        assertThat(decoded).isEqualTo("FAKE_MP4_BYTES_2")
+
+        // Temp file was cleaned up immediately.
+        assertThat(createdFiles).hasSize(1)
+        assertThat(createdFiles.first().exists()).isFalse()
+
+        sink.close()
+    }
+
+    @Test
+    fun `no-ops cleanly below API 26`() {
+        val exporter = InMemoryLogRecordExporter.create()
+        val otel = OpenTelemetrySdk.builder()
+            .setLoggerProvider(
+                SdkLoggerProvider.builder()
+                    .addLogRecordProcessor(SimpleLogRecordProcessor.create(exporter))
+                    .build(),
+            )
+            .build()
+        val emitter = ReplayLogEmitter.create(otel, maxChunkBytes = 262_144)
+        var factoryCalled = false
+        val sink = Mp4VideoSink(
+            cacheDir = RuntimeEnvironment.getApplication().cacheDir,
+            emitter = emitter,
+            config = ReplayConfiguration(enabled = true),
+            encoderFactory = { file, w, h, _, _ ->
+                factoryCalled = true
+                FakeVideoSegmentEncoder(file, w, h)
+            },
+            apiLevelProvider = { 25 },
+        )
+
+        sink.startSegment("sess-25", "seg-25")
+        sink.onFrame(
+            CapturedFrame(
+                bitmap = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888),
+                timestampMs = 1_000L,
+                sourceWidth = 128,
+                sourceHeight = 128,
+                screenName = "LegacyActivity",
+            ),
+        )
+        sink.flush()
+
+        assertThat(factoryCalled).isFalse()
+        assertThat(exporter.finishedLogRecordItems).isEmpty()
+    }
+
+    @Test
+    fun `applies bounded QP tuning on API 31+ and defaults to 15s segments`() {
+        assertThat(ReplayConfiguration().segmentDurationMs).isEqualTo(15_000L)
+
+        val api26Format = MediaFormat.createVideoFormat(CleanRoomH264Encoder.MIME_TYPE_AVC, 540, 1200)
+        CleanRoomH264Encoder.applyQualityTuning(api26Format, apiLevel = 26, vbrSupported = true)
+        assertThat(api26Format.getInteger(MediaFormat.KEY_BITRATE_MODE))
+            .isEqualTo(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+        assertThat(api26Format.containsKey(CleanRoomH264Encoder.KEY_VIDEO_QP_I_MAX)).isFalse()
+
+        val api34Format = MediaFormat.createVideoFormat(CleanRoomH264Encoder.MIME_TYPE_AVC, 540, 1200)
+        CleanRoomH264Encoder.applyQualityTuning(api34Format, apiLevel = 34, vbrSupported = false)
+        assertThat(api34Format.containsKey(MediaFormat.KEY_BITRATE_MODE)).isFalse()
+        assertThat(api34Format.getInteger(CleanRoomH264Encoder.KEY_VIDEO_QP_I_MIN))
+            .isEqualTo(CleanRoomH264Encoder.DEFAULT_QP_I_MIN)
+        assertThat(api34Format.getInteger(CleanRoomH264Encoder.KEY_VIDEO_QP_I_MAX))
+            .isEqualTo(CleanRoomH264Encoder.DEFAULT_QP_I_MAX)
+        assertThat(api34Format.getInteger(CleanRoomH264Encoder.KEY_VIDEO_QP_P_MIN))
+            .isEqualTo(CleanRoomH264Encoder.DEFAULT_QP_P_MIN)
+        assertThat(api34Format.getInteger(CleanRoomH264Encoder.KEY_VIDEO_QP_P_MAX))
+            .isEqualTo(CleanRoomH264Encoder.DEFAULT_QP_P_MAX)
+    }
+}

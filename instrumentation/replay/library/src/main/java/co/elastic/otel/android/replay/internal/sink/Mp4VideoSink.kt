@@ -1,0 +1,247 @@
+/*
+ * Licensed to Elasticsearch B.V. under one or more contributor
+ * license agreements. See the NOTICE file distributed with
+ * this work for additional information regarding copyright
+ * ownership. Elasticsearch B.V. licenses this file to you under
+ * the Apache License, Version 2.0 (the "License"); you may
+ * not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *	http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package co.elastic.otel.android.replay.internal.sink
+
+import android.os.Build
+import android.util.Base64
+import co.elastic.otel.android.common.internal.logging.Elog
+import co.elastic.otel.android.replay.ReplayConfiguration
+import co.elastic.otel.android.replay.internal.capture.CapturedFrame
+import co.elastic.otel.android.replay.internal.export.ReplayLogEmitter
+import co.elastic.otel.android.replay.internal.window.TouchPoint
+import java.io.File
+import java.util.UUID
+
+/**
+ * This class is internal and is hence not for public use. Its APIs are unstable and can change at
+ * any time.
+ *
+ * Encodes masked frames into H.264 MP4 video segments using [CleanRoomH264Encoder] and emits
+ * them as base64-encoded JSON envelopes over OTLP logs (`elastic.replay.format = "mp4/h264"`).
+ * Requires API 26+; safely no-ops on API 23-25.
+ */
+internal class Mp4VideoSink(
+    private val cacheDir: File,
+    private val emitter: ReplayLogEmitter,
+    private val config: ReplayConfiguration,
+    private val encoderFactory: EncoderFactory = DefaultEncoderFactory,
+    private val apiLevelProvider: () -> Int = { Build.VERSION.SDK_INT },
+) : ReplaySink {
+
+    internal fun interface EncoderFactory {
+        fun create(
+            outputFile: File,
+            width: Int,
+            height: Int,
+            frameRate: Int,
+            bitRate: Int,
+        ): VideoSegmentEncoder
+    }
+
+    override val format: String = ReplayLogEmitter.FORMAT_MP4_H264
+
+    private val logger = Elog.getLogger()
+    private var sessionId: String? = null
+    private var segmentId: String = ""
+    private var sequence: Long = 0L
+
+    private var activeEncoder: VideoSegmentEncoder? = null
+    private var videoStartMs: Long = 0L
+    private var lastFrameMs: Long = 0L
+    private var lastScreenName: String? = null
+    private var warnedApiFloor: Boolean = false
+
+    override fun startSegment(sessionId: String?, segmentId: String) {
+        flush()
+        this.sessionId = sessionId
+        this.segmentId = segmentId
+        this.sequence = 0L
+    }
+
+    override fun onFrame(frame: CapturedFrame) {
+        try {
+            if (apiLevelProvider() < Build.VERSION_CODES.O) {
+                if (!warnedApiFloor) {
+                    warnedApiFloor = true
+                    logger.debug("MP4_VIDEO replay mode requires API 26+; no-op on API {}", apiLevelProvider())
+                }
+                return
+            }
+            if (segmentId.isEmpty()) {
+                return
+            }
+
+            val width = frame.bitmap.width
+            val height = frame.bitmap.height
+            val current = activeEncoder
+            if (current != null && (current.width != width || current.height != height)) {
+                finalizeActiveVideo()
+            }
+
+            val encoder = activeEncoder ?: openEncoder(width, height, frame.timestampMs) ?: return
+            val ptsUs = ((frame.timestampMs - videoStartMs).coerceAtLeast(0L)) * 1000L
+            encoder.encodeFrame(frame.bitmap, ptsUs)
+            lastFrameMs = frame.timestampMs
+            lastScreenName = frame.screenName
+
+            if (frame.timestampMs - videoStartMs >= config.segmentDurationMs) {
+                finalizeActiveVideo()
+            }
+        } catch (t: Throwable) {
+            logger.debug("Failed to encode MP4 replay frame", t)
+            discardActiveVideo()
+        } finally {
+            frame.bitmap.recycle()
+        }
+    }
+
+    override fun onTouch(touch: TouchPoint, screenName: String?, scale: Float) {
+        // B2 emits video segments; touch overlays can be added as companion events later.
+    }
+
+    override fun flush() {
+        finalizeActiveVideo()
+    }
+
+    override fun close() {
+        finalizeActiveVideo()
+    }
+
+    private fun openEncoder(width: Int, height: Int, startTimestampMs: Long): VideoSegmentEncoder? {
+        val dir = File(cacheDir, REPLAY_CACHE_SUBDIR)
+        if (!dir.exists()) {
+            dir.mkdirs()
+        }
+        val outputFile = File(dir, "seg-${UUID.randomUUID()}.mp4")
+        return try {
+            val encoder = encoderFactory.create(
+                outputFile = outputFile,
+                width = width,
+                height = height,
+                frameRate = config.frameRate,
+                bitRate = config.videoBitRate,
+            )
+            activeEncoder = encoder
+            videoStartMs = startTimestampMs
+            lastFrameMs = startTimestampMs
+            encoder
+        } catch (t: Throwable) {
+            outputFile.delete()
+            logger.debug("Unable to open H.264 encoder", t)
+            null
+        }
+    }
+
+    private fun finalizeActiveVideo() {
+        val encoder = activeEncoder ?: return
+        activeEncoder = null
+        val outputFile = encoder.outputFile
+        val startMs = videoStartMs
+        val endMs = lastFrameMs.coerceAtLeast(startMs)
+        val screenName = lastScreenName
+        val currentSegmentId = segmentId
+        try {
+            val finished = encoder.finish()
+            if (!finished || currentSegmentId.isEmpty() || !outputFile.exists()) {
+                return
+            }
+            val bytes = outputFile.readBytes()
+            if (bytes.isEmpty()) {
+                return
+            }
+            val base64Mp4 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+            val body = buildVideoEnvelopeJson(
+                startTimestampMs = startMs,
+                endTimestampMs = endMs,
+                width = encoder.width,
+                height = encoder.height,
+                frameCount = encoder.frameCount,
+                base64Data = base64Mp4,
+            )
+            emitter.emitEvent(
+                sessionId = sessionId,
+                segmentId = currentSegmentId,
+                sequence = sequence++,
+                eventType = VIDEO_EVENT_TYPE,
+                format = format,
+                screenName = screenName,
+                body = body,
+                timestampMs = startMs,
+            )
+        } catch (t: Throwable) {
+            logger.debug("Failed to emit MP4 replay segment", t)
+        } finally {
+            outputFile.delete()
+        }
+    }
+
+    private fun discardActiveVideo() {
+        val encoder = activeEncoder ?: return
+        activeEncoder = null
+        try {
+            encoder.close()
+        } catch (_: Throwable) {
+            // Best-effort cleanup.
+        } finally {
+            encoder.outputFile.delete()
+        }
+    }
+
+    private object DefaultEncoderFactory : EncoderFactory {
+        override fun create(
+            outputFile: File,
+            width: Int,
+            height: Int,
+            frameRate: Int,
+            bitRate: Int,
+        ): VideoSegmentEncoder {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                throw UnsupportedOperationException("MP4_VIDEO requires API 26+")
+            }
+            return CleanRoomH264Encoder(
+                outputFile = outputFile,
+                requestedWidth = width,
+                requestedHeight = height,
+                frameRate = frameRate,
+                requestedBitRate = bitRate,
+            )
+        }
+    }
+
+    companion object {
+        const val VIDEO_EVENT_TYPE = 5L
+        private const val REPLAY_CACHE_SUBDIR = "elastic-replay"
+
+        internal fun buildVideoEnvelopeJson(
+            startTimestampMs: Long,
+            endTimestampMs: Long,
+            width: Int,
+            height: Int,
+            frameCount: Int,
+            base64Data: String,
+        ): String {
+            return "{\"type\":$VIDEO_EVENT_TYPE,\"timestamp\":$startTimestampMs," +
+                "\"data\":{\"tag\":\"video\",\"payload\":{" +
+                "\"mime\":\"video/mp4\",\"codecs\":\"avc1.42E01E\"," +
+                "\"width\":$width,\"height\":$height," +
+                "\"startTimestamp\":$startTimestampMs,\"endTimestamp\":$endTimestampMs," +
+                "\"frameCount\":$frameCount,\"data\":\"$base64Data\"}}}"
+        }
+    }
+}

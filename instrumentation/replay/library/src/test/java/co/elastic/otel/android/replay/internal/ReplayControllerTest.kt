@@ -1,0 +1,252 @@
+/*
+ * Licensed to Elasticsearch B.V. under one or more contributor
+ * license agreements. See the NOTICE file distributed with
+ * this work for additional information regarding copyright
+ * ownership. Elasticsearch B.V. licenses this file to you under
+ * the Apache License, Version 2.0 (the "License"); you may
+ * not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *	http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package co.elastic.otel.android.replay.internal
+
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.os.Handler
+import android.os.Looper
+import co.elastic.otel.android.instrumentation.internal.SessionObserver
+import co.elastic.otel.android.replay.ReplayConfiguration
+import co.elastic.otel.android.replay.internal.capture.CapturedFrame
+import co.elastic.otel.android.replay.internal.capture.FrameCapturer
+import co.elastic.otel.android.replay.internal.export.ReplayLogEmitter
+import co.elastic.otel.android.replay.internal.sink.Mp4VideoSink
+import co.elastic.otel.android.replay.internal.sink.ReplaySink
+import co.elastic.otel.android.replay.internal.window.TouchPoint
+import io.opentelemetry.sdk.OpenTelemetrySdk
+import io.opentelemetry.sdk.logs.SdkLoggerProvider
+import io.opentelemetry.sdk.logs.export.SimpleLogRecordProcessor
+import io.opentelemetry.sdk.testing.exporter.InMemoryLogRecordExporter
+import java.io.Closeable
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+import org.assertj.core.api.Assertions.assertThat
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+
+@RunWith(RobolectricTestRunner::class)
+class ReplayControllerTest {
+
+    private class FakeSessionObserver(
+        @Volatile var sessionId: String?,
+    ) : SessionObserver {
+        private val listeners = CopyOnWriteArrayList<SessionObserver.SessionRotationListener>()
+
+        override fun getCurrentSessionId(): String? = sessionId
+
+        override fun addSessionRotationListener(
+            listener: SessionObserver.SessionRotationListener,
+        ): Closeable {
+            listeners.add(listener)
+            return Closeable { listeners.remove(listener) }
+        }
+
+        fun rotateTo(newId: String) {
+            sessionId = newId
+            listeners.forEach { it.onSessionRotated(newId) }
+        }
+    }
+
+    private class FakeReplaySink(
+        private val emitter: ReplayLogEmitter,
+    ) : ReplaySink {
+        override val format: String = ReplayLogEmitter.FORMAT_MP4_H264
+        private var sessionId: String? = null
+        private var segmentId: String = ""
+        private var sequence: Long = 0L
+
+        override fun startSegment(sessionId: String?, segmentId: String) {
+            this.sessionId = sessionId
+            this.segmentId = segmentId
+            this.sequence = 0L
+        }
+
+        override fun onFrame(frame: CapturedFrame) {
+            try {
+                if (segmentId.isEmpty()) return
+                emitter.emitEvent(
+                    sessionId = sessionId,
+                    segmentId = segmentId,
+                    sequence = sequence++,
+                    eventType = Mp4VideoSink.VIDEO_EVENT_TYPE,
+                    format = format,
+                    screenName = frame.screenName,
+                    body = "{\"type\":5}",
+                    timestampMs = frame.timestampMs,
+                )
+            } finally {
+                frame.bitmap.recycle()
+            }
+        }
+
+        override fun onTouch(touch: TouchPoint, screenName: String?, scale: Float) = Unit
+
+        override fun flush() = Unit
+
+        override fun close() = Unit
+    }
+
+    @Test
+    fun `disabled by default and emits start plus events with segment rotation on session change`() {
+        val exporter = InMemoryLogRecordExporter.create()
+        val otel = OpenTelemetrySdk.builder()
+            .setLoggerProvider(
+                SdkLoggerProvider.builder()
+                    .addLogRecordProcessor(SimpleLogRecordProcessor.create(exporter))
+                    .build(),
+            )
+            .build()
+        val sessionObserver = FakeSessionObserver("00000000-0000-0000-0000-000000000001")
+        val segCounter = AtomicInteger(0)
+
+        val controller = ReplayController(
+            application = RuntimeEnvironment.getApplication(),
+            openTelemetry = otel,
+            sessionObserver = sessionObserver,
+            clockMs = { 1_700_000_000_000L },
+            segmentIdGenerator = { "segment-${segCounter.incrementAndGet()}" },
+            sinkFactory = { _, emitter -> FakeReplaySink(emitter) },
+            apiLevelProvider = { 33 },
+        )
+
+        assertThat(controller.isRecording()).isFalse()
+        assertThat(exporter.finishedLogRecordItems).isEmpty()
+
+        // Enable with 50% sampleRate (session ...00000001 has u ~= 0.0 -> sampled).
+        controller.updateConfiguration(
+            ReplayConfiguration(enabled = true, sampleRate = 0.5),
+        )
+        assertThat(controller.isRecording()).isTrue()
+        assertThat(controller.getCurrentSegmentId()).isEqualTo("segment-1")
+
+        controller.handleFrame(
+            CapturedFrame(
+                bitmap = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888),
+                timestampMs = 1_000L,
+                sourceWidth = 128,
+                sourceHeight = 128,
+                screenName = "MainActivity",
+            ),
+        )
+        controller.flush()
+
+        // Rotate to an unsampled session (...ffffffff -> u ~= 1.0 >= 0.5).
+        sessionObserver.rotateTo("00000000-0000-0000-0000-0000ffffffff")
+        assertThat(controller.isRecording()).isFalse()
+        assertThat(controller.getCurrentSegmentId()).isNull()
+
+        // Rotate back to a sampled session (...00000002 -> u ~= 0.0 < 0.5) -> new segment, seq resets to 0.
+        sessionObserver.rotateTo("00000000-0000-0000-0000-000000000002")
+        assertThat(controller.isRecording()).isTrue()
+        assertThat(controller.getCurrentSegmentId()).isEqualTo("segment-2")
+
+        controller.handleFrame(
+            CapturedFrame(
+                bitmap = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888),
+                timestampMs = 2_000L,
+                sourceWidth = 128,
+                sourceHeight = 128,
+                screenName = "DetailActivity",
+            ),
+        )
+        controller.flush()
+        controller.close()
+
+        val starts = exporter.finishedLogRecordItems.filter { it.eventName == "elastic.replay.start" }
+        val events = exporter.finishedLogRecordItems.filter { it.eventName == "elastic.replay.event" }
+
+        assertThat(starts).hasSize(2)
+        assertThat(starts[0].attributes.get(ReplayLogEmitter.ATTR_SEGMENT_ID)).isEqualTo("segment-1")
+        assertThat(starts[0].attributes.get(ReplayLogEmitter.ATTR_FORMAT)).isEqualTo("mp4/h264")
+        assertThat(starts[1].attributes.get(ReplayLogEmitter.ATTR_SEGMENT_ID)).isEqualTo("segment-2")
+
+        val seg1Events = events.filter {
+            it.attributes.get(ReplayLogEmitter.ATTR_SEGMENT_ID) == "segment-1"
+        }
+        val seg2Events = events.filter {
+            it.attributes.get(ReplayLogEmitter.ATTR_SEGMENT_ID) == "segment-2"
+        }
+        assertThat(seg1Events.map { it.attributes.get(ReplayLogEmitter.ATTR_SEQUENCE) })
+            .containsExactly(0L)
+        assertThat(seg2Events.map { it.attributes.get(ReplayLogEmitter.ATTR_SEQUENCE) })
+            .containsExactly(0L)
+    }
+
+    @Test
+    fun `stays inactive below API 26 and supports pause and resume`() {
+        val exporter = InMemoryLogRecordExporter.create()
+        val otel = OpenTelemetrySdk.builder()
+            .setLoggerProvider(
+                SdkLoggerProvider.builder()
+                    .addLogRecordProcessor(SimpleLogRecordProcessor.create(exporter))
+                    .build(),
+            )
+            .build()
+
+        val api25Controller = ReplayController(
+            application = RuntimeEnvironment.getApplication(),
+            openTelemetry = otel,
+            sessionObserver = FakeSessionObserver("00000000-0000-0000-0000-000000000001"),
+            apiLevelProvider = { 25 },
+        )
+        api25Controller.updateConfiguration(ReplayConfiguration(enabled = true))
+        assertThat(api25Controller.isRecording()).isFalse()
+        api25Controller.close()
+
+        val activeController = ReplayController(
+            application = RuntimeEnvironment.getApplication(),
+            openTelemetry = otel,
+            sessionObserver = FakeSessionObserver("00000000-0000-0000-0000-000000000001"),
+            apiLevelProvider = { 33 },
+        )
+        activeController.updateConfiguration(ReplayConfiguration(enabled = true))
+        assertThat(activeController.isRecording()).isTrue()
+        activeController.pause()
+        assertThat(activeController.isRecording()).isFalse()
+        activeController.resume()
+        assertThat(activeController.isRecording()).isTrue()
+        activeController.close()
+    }
+
+    @Test
+    fun `FrameCapturer deduplicates identical static frames`() {
+        val delivered = mutableListOf<CapturedFrame>()
+        val capturer = FrameCapturer(
+            mainHandler = Handler(Looper.getMainLooper()),
+            workerHandler = Handler(Looper.getMainLooper()),
+            rootWindowProvider = { null },
+            screenNameProvider = { "TestScreen" },
+            onFrameCaptured = { delivered.add(it) },
+        )
+
+        val frame1 = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.BLUE) }
+        val frame2 = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.BLUE) }
+        val frame3 = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.GREEN) }
+
+        assertThat(capturer.deliverIfChanged(frame1, 100L, 64, 64, "TestScreen")).isTrue()
+        assertThat(capturer.deliverIfChanged(frame2, 200L, 64, 64, "TestScreen")).isFalse()
+        assertThat(capturer.deliverIfChanged(frame3, 300L, 64, 64, "TestScreen")).isTrue()
+        assertThat(delivered).hasSize(2)
+        delivered.forEach { it.bitmap.recycle() }
+        capturer.close()
+    }
+}

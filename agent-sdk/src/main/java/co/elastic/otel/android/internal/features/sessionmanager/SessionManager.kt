@@ -100,12 +100,20 @@ internal class SessionManager private constructor(
         return null
     }
 
+    internal fun peekSessionId(): String? = synchronized(sessionLock) {
+        session?.id
+    }
+
     internal fun clearSession() {
         setSession(null)
     }
 
     internal fun addListener(listener: Listener) {
         listeners.addIfAbsent(listener)
+    }
+
+    internal fun removeListener(listener: Listener) {
+        listeners.remove(listener)
     }
 
     private fun setSession(value: InnerSession?) = synchronized(sessionLock) {

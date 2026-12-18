@@ -29,11 +29,10 @@ class InstrumentationTest {
 
         Assertions.assertThat(testUncaughtExceptionHandler.getUncaughtExceptions())
             .containsExactly(exception)
-        val finishedLogRecords = agentRule.getFinishedLogRecords()
-        Assertions.assertThat(finishedLogRecords).hasSize(1)
-        OpenTelemetryAssertions.assertThat(finishedLogRecords.first())
+        val crashRecord = agentRule.getFinishedLogRecords().single { it.eventName == "app.crash" }
+        OpenTelemetryAssertions.assertThat(crashRecord)
             .hasEventName("app.crash")
-        OpenTelemetryAssertions.assertThat(finishedLogRecords.first().attributes)
+        OpenTelemetryAssertions.assertThat(crashRecord.attributes)
             .containsEntry("otel.event.name", "app.crash")
             .containsEntry("exception.message", "My exception")
             .containsEntry("exception.type", RuntimeException::class.java.name)

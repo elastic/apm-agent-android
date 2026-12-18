@@ -24,10 +24,11 @@ import co.elastic.otel.android.internal.features.screen.CurrentScreen
 import co.elastic.otel.android.internal.services.ServiceManager
 import co.elastic.otel.android.internal.services.network.NetworkService
 import co.elastic.otel.android.internal.services.network.data.NetworkType
-import io.opentelemetry.api.common.AttributeKey
+import co.elastic.otel.android.internal.session.DefaultSession
 import io.opentelemetry.api.common.Attributes
 import io.opentelemetry.semconv.incubating.AppIncubatingAttributes
 import io.opentelemetry.semconv.incubating.NetworkIncubatingAttributes
+import io.opentelemetry.semconv.incubating.SessionIncubatingAttributes
 
 /**
  * This class is internal and is hence not for public use. Its APIs are unstable and can change at
@@ -47,7 +48,14 @@ internal class CommonAttributesInterceptor(
         val networkType = networkService.getType()
 
         builder.put(NetworkIncubatingAttributes.NETWORK_CONNECTION_TYPE, networkType.name)
-        sessionProvider.getSession()?.getId()?.let { builder.put(SESSION_ID_ATTRIBUTE_KEY, it) }
+        if (item.get(SessionIncubatingAttributes.SESSION_ID) == null) {
+            sessionProvider.getSession()?.let { session ->
+                builder.put(SessionIncubatingAttributes.SESSION_ID, session.getId())
+                (session as? DefaultSession)?.previousId?.let {
+                    builder.put(SessionIncubatingAttributes.SESSION_PREVIOUS_ID, it)
+                }
+            }
+        }
 
         if (networkType is NetworkType.Cell) {
             networkType.subTypeName?.let {
@@ -58,10 +66,5 @@ internal class CommonAttributesInterceptor(
             }
         }
         return builder.build()
-    }
-
-    companion object {
-        private val SESSION_ID_ATTRIBUTE_KEY: AttributeKey<String> =
-            AttributeKey.stringKey("session.id")
     }
 }

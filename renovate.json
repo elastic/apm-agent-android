@@ -4,8 +4,7 @@
     "local>elastic/renovate-config"
   ],
   "addLabels": [
-    "dependencies",
-    "oblt-aw/ai/merge-ready"
+    "dependencies"
   ],
   "ignorePaths": [
     ".ci/**",

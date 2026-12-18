@@ -13,7 +13,6 @@ updates:
       time: "22:00"
     labels:
       - "dependencies"
-      - "oblt-aw/ai/merge-ready"
     exclude-paths:
       - ".github/workflows/trigger-*-aw-*.yml"
     groups:

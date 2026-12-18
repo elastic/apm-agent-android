@@ -1,6 +1,6 @@
 [versions]
 opentelemetry = "1.68.0"
-opentelemetry-contrib = "1.62.1-alpha"
+opentelemetry-contrib = "1.63.0-alpha"
 byteBuddy = "1.18.17"
 kotlin = "2.5.0"
 android = "9.5.3"

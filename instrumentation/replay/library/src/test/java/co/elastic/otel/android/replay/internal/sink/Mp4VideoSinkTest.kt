@@ -309,4 +309,60 @@ class Mp4VideoSinkTest {
         assertThat(encoders.single().recordedPtsUs).containsExactly(0L, 5_000_000L)
         sink.close()
     }
+
+    @Test
+    fun `flush repeats retained frame to preserve static duration before rotation timer fires`() {
+        val exporter = InMemoryLogRecordExporter.create()
+        val otel = OpenTelemetrySdk.builder()
+            .setLoggerProvider(
+                SdkLoggerProvider.builder()
+                    .addLogRecordProcessor(SimpleLogRecordProcessor.create(exporter))
+                    .build(),
+            )
+            .build()
+        val emitter = ReplayLogEmitter.create(otel, maxChunkBytes = 262_144)
+        val nowMs = AtomicLong(1_000L)
+        val encoders = mutableListOf<FakeVideoSegmentEncoder>()
+        val cacheDir = File(RuntimeEnvironment.getApplication().cacheDir, "mp4-static-flush-test")
+
+        val sink = Mp4VideoSink(
+            cacheDir = cacheDir,
+            emitter = emitter,
+            config = ReplayConfiguration(
+                enabled = true,
+                segmentDurationMs = 15_000L,
+            ),
+            encoderFactory = { file, w, h, _, _ ->
+                FakeVideoSegmentEncoder(file, w, h).also { encoders.add(it) }
+            },
+            apiLevelProvider = { 33 },
+            scheduler = Handler(Looper.getMainLooper()),
+            clockMs = { nowMs.get() },
+        )
+
+        sink.startSegment(sessionId = "sess-flush", segmentId = "seg-flush-1")
+        sink.onFrame(
+            CapturedFrame(
+                bitmap = Bitmap.createBitmap(180, 320, Bitmap.Config.ARGB_8888),
+                timestampMs = 1_000L,
+                sourceWidth = 360,
+                sourceHeight = 640,
+                screenName = "PausedScreen",
+            ),
+        )
+
+        // Screen remains static for 10s, then pauses/flushes before the 15s timer fires.
+        nowMs.set(11_000L)
+        sink.flush()
+
+        assertThat(exporter.finishedLogRecordItems).hasSize(1)
+        val payload = JSONObject(exporter.finishedLogRecordItems.first().bodyValue!!.asString())
+            .getJSONObject("data")
+            .getJSONObject("payload")
+        assertThat(payload.getLong("startTimestamp")).isEqualTo(1_000L)
+        assertThat(payload.getLong("endTimestamp")).isEqualTo(11_000L)
+        assertThat(payload.getInt("frameCount")).isEqualTo(2)
+        assertThat(encoders.single().recordedPtsUs).containsExactly(0L, 10_000_000L)
+        sink.close()
+    }
 }

@@ -112,8 +112,14 @@ internal class FrameCapturer(
     }
 
     fun updateConfiguration(configuration: ReplayConfiguration) {
+        val previous = config
         config = configuration
-        dirty.set(true)
+        if (previous != configuration) {
+            // Invalidate any in-flight capture holding the previous privacy/masking configuration.
+            invalidateInFlightAndDedup()
+        } else {
+            dirty.set(true)
+        }
     }
 
     fun markDirty() {
@@ -121,6 +127,13 @@ internal class FrameCapturer(
     }
 
     fun resetDedupState() {
+        invalidateInFlightAndDedup()
+    }
+
+    private fun invalidateInFlightAndDedup() {
+        captureGeneration.incrementAndGet()
+        inFlightCaptureId.set(0L)
+        cancelPendingFrameCallback()
         dirty.set(true)
         synchronized(dedupLock) {
             lastFrameHash = Long.MIN_VALUE
@@ -133,11 +146,8 @@ internal class FrameCapturer(
 
     fun pause() {
         paused.set(true)
-        captureGeneration.incrementAndGet()
-        inFlightCaptureId.set(0L)
         mainHandler.removeCallbacks(captureRunnable)
-        cancelPendingFrameCallback()
-        resetDedupState()
+        invalidateInFlightAndDedup()
     }
 
     fun resume() {
@@ -145,8 +155,7 @@ internal class FrameCapturer(
             return
         }
         if (paused.compareAndSet(true, false)) {
-            captureGeneration.incrementAndGet()
-            resetDedupState()
+            invalidateInFlightAndDedup()
             scheduleNextTick(immediate = true)
         }
     }
@@ -154,11 +163,8 @@ internal class FrameCapturer(
     override fun close() {
         running.set(false)
         paused.set(true)
-        captureGeneration.incrementAndGet()
-        inFlightCaptureId.set(0L)
         mainHandler.removeCallbacks(captureRunnable)
-        cancelPendingFrameCallback()
-        resetDedupState()
+        invalidateInFlightAndDedup()
     }
 
     private fun cancelPendingFrameCallback() {
@@ -198,6 +204,8 @@ internal class FrameCapturer(
         }
         val captureId = nextCaptureId.incrementAndGet()
         if (!inFlightCaptureId.compareAndSet(0L, captureId)) {
+            // Preserve the redraw signal so the latest UI state is captured on a subsequent tick.
+            dirty.set(true)
             return
         }
         val generation = captureGeneration.get()
@@ -235,6 +243,7 @@ internal class FrameCapturer(
                             sourceHeight = sourceHeight,
                             screenName = screenName,
                             captureGeneration = recordingGeneration,
+                            expectedCapturerGeneration = generation,
                         )
                     } finally {
                         inFlightCaptureId.compareAndSet(captureId, 0L)
@@ -362,6 +371,7 @@ internal class FrameCapturer(
                                     sourceHeight = sourceHeight,
                                     screenName = screenName,
                                     captureGeneration = recordingGeneration,
+                                    expectedCapturerGeneration = generation,
                                 )
                             } finally {
                                 inFlightCaptureId.compareAndSet(captureId, 0L)
@@ -388,6 +398,7 @@ internal class FrameCapturer(
         sourceHeight: Int,
         screenName: String?,
         captureGeneration: Long = 0L,
+        expectedCapturerGeneration: Long? = null,
     ): Boolean {
         val width = bitmap.width
         val height = bitmap.height
@@ -398,7 +409,10 @@ internal class FrameCapturer(
         }
 
         val hash = computeFastBitmapHash(bitmap)
-        val isDuplicate = synchronized(dedupLock) {
+        val shouldDrop = synchronized(dedupLock) {
+            if (expectedCapturerGeneration != null && !isCaptureValid(expectedCapturerGeneration)) {
+                return@synchronized true
+            }
             val currentBuffer = scratchPixels?.takeIf { it.size == pixelCount } ?: IntArray(pixelCount)
             bitmap.getPixels(currentBuffer, 0, width, 0, 0, width, height)
             val matchesPrevious = hash == lastFrameHash &&
@@ -419,7 +433,7 @@ internal class FrameCapturer(
                 false
             }
         }
-        if (isDuplicate) {
+        if (shouldDrop) {
             bitmap.recycle()
             return false
         }

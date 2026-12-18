@@ -165,9 +165,15 @@ internal object ViewMaskCollector {
                     }
                 }
                 view is TextView -> {
-                    if (config.maskAllText && !view.text.isNullOrEmpty()) {
-                        collectTextViewRects(view, viewMatrix, clippedSelfRect, out)
-                        return
+                    if (config.maskAllText) {
+                        if (!view.text.isNullOrEmpty()) {
+                            collectTextViewRects(view, viewMatrix, clippedSelfRect, out)
+                            return
+                        }
+                        if (!view.hint.isNullOrEmpty()) {
+                            out.add(clippedSelfRect)
+                            return
+                        }
                     }
                 }
                 view is ImageView -> {

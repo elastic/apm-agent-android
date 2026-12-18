@@ -526,6 +526,51 @@ class ViewMaskCollectorTest {
         assertThat(clippedRects).containsExactly(Rect(10, 10, 110, 60))
     }
 
+    @Test
+    fun `masks visible TextView hint when text is empty and masks overflowing Compose descendants`() {
+        val context = RuntimeEnvironment.getApplication()
+        val root = FrameLayout(context)
+        val hintOnlyTextView = TextView(context).apply {
+            text = ""
+            hint = "Enter SSN"
+        }
+        root.addView(hintOnlyTextView)
+        layoutView(root, 0, 0, 400, 400)
+        layoutView(hintOnlyTextView, 20, 30, 220, 80)
+
+        val rects = ViewMaskCollector.collect(root, ReplayConfiguration(enabled = true, maskAllText = true))
+        assertThat(rects).containsExactly(Rect(20, 30, 220, 80))
+
+        // Compose container tagged MASK with an overflowing child outside container bounds.
+        val overflowingChild = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(150f, 20f, 350f, 80f),
+            semantics = SemanticsConfiguration().apply {
+                set(SemanticsProperties.Text, listOf(AnnotatedString("Overflowing secret")))
+            },
+        )
+        val maskedBox = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(10f, 20f, 100f, 80f),
+            semantics = SemanticsConfiguration().apply {
+                set(SemanticsProperties.TestTag, ElasticSessionReplay.MASK_VIEW_TAG)
+            },
+            children = listOf(overflowingChild),
+        )
+        val composeOut = mutableListOf<Rect>()
+        ComposeMaskCollector.walkNode(
+            node = maskedBox,
+            clipRect = Rect(0, 0, 400, 400),
+            rootOriginX = 0,
+            rootOriginY = 0,
+            config = ReplayConfiguration(enabled = true),
+            inheritedTag = ViewMaskCollector.TagOverride.NONE,
+            out = composeOut,
+        )
+        assertThat(composeOut).containsExactlyInAnyOrder(
+            Rect(10, 20, 100, 80),
+            Rect(150, 20, 350, 80),
+        )
+    }
+
     private class FakeLayoutCoordinates(
         private val windowBounds: androidx.compose.ui.geometry.Rect,
     ) : LayoutCoordinates {

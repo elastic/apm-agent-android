@@ -109,9 +109,25 @@ internal object ComposeMaskCollector {
         }
 
         // Password fields and explicit MASK tags cannot be overridden by an ancestor UNMASK tag.
+        // Continue traversing children when MASK is active because Compose containers do not clip
+        // overflowing descendants by default.
         if (nodeTag == ViewMaskCollector.TagOverride.MASK || isPasswordSemantics(semantics)) {
             if (visibleRect != null && !visibleRect.isEmpty) {
                 out.add(visibleRect)
+            }
+            val children = readChildren(node)
+            for (child in children) {
+                if (child != null) {
+                    walkNode(
+                        node = child,
+                        clipRect = clipRect,
+                        rootOriginX = rootOriginX,
+                        rootOriginY = rootOriginY,
+                        config = config,
+                        inheritedTag = ViewMaskCollector.TagOverride.MASK,
+                        out = out,
+                    )
+                }
             }
             return
         }

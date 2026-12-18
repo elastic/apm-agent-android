@@ -351,4 +351,40 @@ class ReplayControllerTest {
         val events = exporter.finishedLogRecordItems.filter { it.eventName == "elastic.replay.event" }
         assertThat(events).hasSize(1)
     }
+
+    @Test
+    fun `invalidates in-flight captures on privacy config update and prevents stale dedup poisoning`() {
+        val delivered = mutableListOf<CapturedFrame>()
+        val capturer = FrameCapturer(
+            mainHandler = Handler(Looper.getMainLooper()),
+            workerHandler = Handler(Looper.getMainLooper()),
+            rootWindowProvider = { null },
+            screenNameProvider = { "TestScreen" },
+            onFrameCaptured = { delivered.add(it) },
+        )
+        capturer.start(ReplayConfiguration(enabled = true, maskAllText = false))
+
+        // Privacy setting changes while an older capture (generation 1) is still in flight.
+        capturer.updateConfiguration(ReplayConfiguration(enabled = true, maskAllText = true))
+
+        val staleFrame = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.CYAN) }
+        assertThat(
+            capturer.deliverIfChanged(
+                bitmap = staleFrame,
+                timestampMs = 100L,
+                sourceWidth = 64,
+                sourceHeight = 64,
+                screenName = "TestScreen",
+                expectedCapturerGeneration = 1L,
+            ),
+        ).isFalse()
+        assertThat(staleFrame.isRecycled).isTrue()
+
+        // The stale rejected frame must NOT have populated the dedup cache for an identical new frame.
+        val freshFrame = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.CYAN) }
+        assertThat(capturer.deliverIfChanged(freshFrame, 200L, 64, 64, "TestScreen")).isTrue()
+        assertThat(delivered).hasSize(1)
+        delivered.forEach { it.bitmap.recycle() }
+        capturer.close()
+    }
 }

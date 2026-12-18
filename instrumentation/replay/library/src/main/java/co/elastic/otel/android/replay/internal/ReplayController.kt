@@ -18,6 +18,7 @@
  */
 package co.elastic.otel.android.replay.internal
 
+import android.app.ActivityManager
 import android.app.Application
 import android.os.Build
 import android.os.Handler
@@ -91,11 +92,13 @@ internal class ReplayController(
         }
 
         var startedNow = false
+        var pendingTeardown: TeardownHandle? = null
         synchronized(lock) {
             if (closed.get()) {
                 return
             }
             val wasEnabled = config.enabled
+            val previousConfig = config
             val sinkConfigChanged = config.maxChunkBytes != newConfig.maxChunkBytes ||
                 config.videoBitRate != newConfig.videoBitRate ||
                 config.segmentDurationMs != newConfig.segmentDurationMs
@@ -103,30 +106,27 @@ internal class ReplayController(
 
             if (!newConfig.enabled) {
                 if (wasEnabled) {
-                    teardownLocked()
+                    pendingTeardown = teardownLocked()
                 }
-                return
-            }
-
-            if (!isApiSupported()) {
+            } else if (!isApiSupported()) {
                 logger.debug(
                     "Session replay requires API 26+; staying inactive on API {}",
                     apiLevelProvider(),
                 )
                 if (wasEnabled) {
-                    teardownLocked()
+                    pendingTeardown = teardownLocked()
                 }
-                return
-            }
-
-            if (!active) {
+            } else if (!active) {
                 startLocked(newConfig, observedSessionId)
                 startedNow = true
             } else if (sinkConfigChanged) {
-                teardownLocked()
+                pendingTeardown = teardownLocked()
                 startLocked(newConfig, observedSessionId)
                 startedNow = true
             } else {
+                if (previousConfig != newConfig) {
+                    recordingGeneration++
+                }
                 frameCapturer?.updateConfiguration(newConfig)
                 val sessionId = observedSessionId ?: currentSessionId
                 val shouldSampleNow = ReplaySampler.shouldSample(sessionId, newConfig.sampleRate)
@@ -135,6 +135,8 @@ internal class ReplayController(
                 }
             }
         }
+
+        awaitTeardown(pendingTeardown)
 
         if (startedNow && !closed.get()) {
             val latestSessionId = sessionObserver?.getCurrentSessionId()
@@ -268,9 +270,10 @@ internal class ReplayController(
         if (!closed.compareAndSet(false, true)) {
             return
         }
-        synchronized(lock) {
+        val pendingTeardown = synchronized(lock) {
             teardownLocked()
         }
+        awaitTeardown(pendingTeardown)
     }
 
     private fun startLocked(activeConfig: ReplayConfiguration, initialSessionId: String?) {
@@ -312,6 +315,7 @@ internal class ReplayController(
 
         tracker.start()
         watcher.start()
+        inForeground = detectCurrentForegroundState(watcher, tracker)
 
         sessionSubscription = sessionObserver?.addSessionRotationListener { rotatedSessionId ->
             onSessionRotated(rotatedSessionId)
@@ -417,13 +421,39 @@ internal class ReplayController(
         )
     }
 
+    private fun detectCurrentForegroundState(
+        watcher: WindowWatcher,
+        tracker: ScreenNameTracker,
+    ): Boolean {
+        if (tracker.isInForeground()) {
+            return true
+        }
+        if (watcher.getActiveRootViews().any { it.visibility == View.VISIBLE && it.isAttachedToWindow }) {
+            return true
+        }
+        return try {
+            val processInfo = ActivityManager.RunningAppProcessInfo()
+            ActivityManager.getMyMemoryState(processInfo)
+            processInfo.importance == 0 ||
+                processInfo.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
     private fun isApiSupported(): Boolean = apiLevelProvider() >= Build.VERSION_CODES.O
 
     private fun postToWorkerLocked(action: () -> Unit) {
         workerHandler?.post(action)
     }
 
-    private fun teardownLocked() {
+    private data class TeardownHandle(
+        val closingSink: ReplaySink?,
+        val handler: Handler?,
+        val thread: HandlerThread?,
+    )
+
+    private fun teardownLocked(): TeardownHandle {
         active = false
         sessionSampled = false
         recordingGeneration++
@@ -442,14 +472,24 @@ internal class ReplayController(
         screenNameTracker?.close()
         screenNameTracker = null
 
-        val closingSink = sink
-        val handler = workerHandler
-        val thread = workerThread
+        val handle = TeardownHandle(
+            closingSink = sink,
+            handler = workerHandler,
+            thread = workerThread,
+        )
         sink = null
         emitter = null
         workerHandler = null
         workerThread = null
+        return handle
+    }
 
+    private fun awaitTeardown(handle: TeardownHandle?) {
+        if (handle == null) {
+            return
+        }
+        val closingSink = handle.closingSink
+        val handler = handle.handler
         if (closingSink != null && handler != null) {
             val latch = CountDownLatch(1)
             if (handler.post {
@@ -467,7 +507,7 @@ internal class ReplayController(
                 }
             }
         }
-        thread?.quitSafely()
+        handle.thread?.quitSafely()
     }
 
     companion object {

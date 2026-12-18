@@ -20,7 +20,6 @@ package co.elastic.otel.android.replay
 
 import android.view.View
 import co.elastic.otel.android.replay.internal.ReplayController
-import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Public entry point for configuring and controlling Android session replay.
@@ -30,21 +29,28 @@ object ElasticSessionReplay {
     const val MASK_VIEW_TAG: String = "elastic-replay-mask"
     const val UNMASK_VIEW_TAG: String = "elastic-replay-unmask"
 
-    private val configurationRef = AtomicReference(ReplayConfiguration.disabled())
-    private val controllerRef = AtomicReference<ReplayController?>(null)
+    private val stateLock = Any()
+
+    @Volatile
+    private var configuration: ReplayConfiguration = ReplayConfiguration.disabled()
+
+    @Volatile
+    private var controller: ReplayController? = null
 
     @JvmStatic
     fun configure(configuration: ReplayConfiguration) {
-        configurationRef.set(configuration)
-        controllerRef.get()?.updateConfiguration(configuration)
+        synchronized(stateLock) {
+            this.configuration = configuration
+            controller?.updateConfiguration(configuration)
+        }
     }
 
     @JvmStatic
-    fun getConfiguration(): ReplayConfiguration = configurationRef.get()
+    fun getConfiguration(): ReplayConfiguration = configuration
 
     @JvmStatic
     fun setScreenName(screenName: String?) {
-        controllerRef.get()?.setManualScreenName(screenName)
+        controller?.setManualScreenName(screenName)
     }
 
     @JvmStatic
@@ -59,31 +65,37 @@ object ElasticSessionReplay {
 
     @JvmStatic
     fun pause() {
-        controllerRef.get()?.pause()
+        controller?.pause()
     }
 
     @JvmStatic
     fun resume() {
-        controllerRef.get()?.resume()
+        controller?.resume()
     }
 
     @JvmStatic
     fun flush() {
-        controllerRef.get()?.flush()
+        controller?.flush()
     }
 
     @JvmStatic
-    fun isRecording(): Boolean = controllerRef.get()?.isRecording() == true
+    fun isRecording(): Boolean = controller?.isRecording() == true
 
     internal fun attachController(controller: ReplayController) {
-        controllerRef.set(controller)
-        val config = configurationRef.get()
-        if (config.enabled) {
-            controller.updateConfiguration(config)
+        synchronized(stateLock) {
+            this.controller = controller
+            val currentConfig = configuration
+            if (currentConfig.enabled) {
+                controller.updateConfiguration(currentConfig)
+            }
         }
     }
 
     internal fun detachController(controller: ReplayController) {
-        controllerRef.compareAndSet(controller, null)
+        synchronized(stateLock) {
+            if (this.controller === controller) {
+                this.controller = null
+            }
+        }
     }
 }

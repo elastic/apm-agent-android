@@ -67,6 +67,7 @@ internal class Mp4VideoSink(
 
     private var activeEncoder: VideoSegmentEncoder? = null
     private var videoStartMs: Long = 0L
+    private var videoOpenClockMs: Long = 0L
     private var lastFrameMs: Long = 0L
     private var lastScreenName: String? = null
     private var lastFrameBitmap: Bitmap? = null
@@ -124,26 +125,33 @@ internal class Mp4VideoSink(
     }
 
     override fun flush() {
-        finalizeActiveVideo()
+        finalizeWithStaticTail(minimumEndMs = null)
     }
 
     override fun close() {
-        finalizeActiveVideo()
+        finalizeWithStaticTail(minimumEndMs = null)
     }
 
     private fun onSegmentTimerFired() {
+        finalizeWithStaticTail(minimumEndMs = videoStartMs + config.segmentDurationMs)
+    }
+
+    private fun finalizeWithStaticTail(minimumEndMs: Long?) {
         val encoder = activeEncoder ?: return
         if (segmentId.isEmpty()) {
             discardActiveVideo()
             return
         }
         try {
-            val endMs = maxOf(clockMs(), videoStartMs + config.segmentDurationMs)
+            val elapsedMs = (clockMs() - videoOpenClockMs).coerceAtLeast(0L)
+            val clockEndMs = videoStartMs + elapsedMs
+            val targetEndMs = if (minimumEndMs != null) maxOf(clockEndMs, minimumEndMs) else clockEndMs
             val retained = lastFrameBitmap
-            if (retained != null && !retained.isRecycled && endMs > lastFrameMs) {
-                val ptsUs = ((endMs - videoStartMs).coerceAtLeast(0L)) * 1000L
+            val minDeltaMs = if (minimumEndMs != null) 1L else MIN_STATIC_FLUSH_REPEAT_MS
+            if (retained != null && !retained.isRecycled && targetEndMs - lastFrameMs >= minDeltaMs) {
+                val ptsUs = ((targetEndMs - videoStartMs).coerceAtLeast(0L)) * 1000L
                 encoder.encodeFrame(retained, ptsUs)
-                lastFrameMs = endMs
+                lastFrameMs = targetEndMs
             }
             finalizeActiveVideo()
         } catch (t: Throwable) {
@@ -153,9 +161,6 @@ internal class Mp4VideoSink(
     }
 
     private fun retainLastFrameBitmap(source: Bitmap) {
-        if (scheduler == null) {
-            return
-        }
         releaseLastFrameBitmap()
         lastFrameBitmap = try {
             source.copy(source.config ?: Bitmap.Config.ARGB_8888, false)
@@ -189,6 +194,7 @@ internal class Mp4VideoSink(
             )
             activeEncoder = encoder
             videoStartMs = startTimestampMs
+            videoOpenClockMs = clockMs()
             lastFrameMs = startTimestampMs
             scheduler?.removeCallbacks(rotationRunnable)
             scheduler?.postDelayed(rotationRunnable, config.segmentDurationMs)
@@ -283,6 +289,7 @@ internal class Mp4VideoSink(
     companion object {
         const val VIDEO_EVENT_TYPE = 5L
         private const val REPLAY_CACHE_SUBDIR = "elastic-replay"
+        private const val MIN_STATIC_FLUSH_REPEAT_MS = 250L
 
         internal fun buildVideoEnvelopeJson(
             startTimestampMs: Long,

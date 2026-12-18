@@ -32,6 +32,7 @@ import androidx.annotation.RequiresApi
 import co.elastic.otel.android.common.internal.logging.Elog
 import java.io.Closeable
 import java.io.File
+import java.util.LinkedList
 import java.util.Locale
 
 /**
@@ -79,6 +80,7 @@ internal class CleanRoomH264Encoder(
     private val inputSurface: Surface
     private val muxer: MediaMuxer
     private val bufferInfo = MediaCodec.BufferInfo()
+    private val ptsMapper = PresentationTimeMapper()
     private val useSoftwareCanvas: Boolean = shouldUseSoftwareCanvas()
     private var muxerTrackIndex: Int = -1
     private var muxerStarted: Boolean = false
@@ -128,6 +130,7 @@ internal class CleanRoomH264Encoder(
             canvas.drawColor(Color.BLACK)
             val dst = Rect(0, 0, width, height)
             canvas.drawBitmap(bitmap, null, dst, null)
+            ptsMapper.enqueue(presentationTimeUs)
         } finally {
             inputSurface.unlockCanvasAndPost(canvas)
         }
@@ -215,6 +218,7 @@ internal class CleanRoomH264Encoder(
                     if (encodedData != null && bufferInfo.size > 0 && !isConfig && muxerStarted) {
                         encodedData.position(bufferInfo.offset)
                         encodedData.limit(bufferInfo.offset + bufferInfo.size)
+                        bufferInfo.presentationTimeUs = ptsMapper.nextOutputPtsUs(bufferInfo.presentationTimeUs)
                         muxer.writeSampleData(muxerTrackIndex, encodedData, bufferInfo)
                     }
                     val sawEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
@@ -234,6 +238,30 @@ internal class CleanRoomH264Encoder(
             codec.release()
         } catch (_: Throwable) {
             // Ignore during init failure cleanup.
+        }
+    }
+
+    internal class PresentationTimeMapper {
+        private val pendingPtsUs = LinkedList<Long>()
+        private var lastMuxedPtsUs: Long = -1L
+
+        fun enqueue(presentationTimeUs: Long) {
+            pendingPtsUs.addLast(presentationTimeUs.coerceAtLeast(0L))
+        }
+
+        fun nextOutputPtsUs(fallbackPtsUs: Long): Long {
+            val candidate = if (pendingPtsUs.isNotEmpty()) {
+                pendingPtsUs.removeFirst()
+            } else {
+                fallbackPtsUs.coerceAtLeast(0L)
+            }
+            val monotonic = if (lastMuxedPtsUs >= 0L && candidate <= lastMuxedPtsUs) {
+                lastMuxedPtsUs + 1L
+            } else {
+                candidate
+            }
+            lastMuxedPtsUs = monotonic
+            return monotonic
         }
     }
 

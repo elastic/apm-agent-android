@@ -24,6 +24,8 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
+import kotlin.math.ceil
+import kotlin.math.floor
 
 /**
  * This class is internal and is hence not for public use. Its APIs are unstable and can change at
@@ -32,11 +34,11 @@ import android.graphics.RectF
 internal object BitmapMasker {
 
     private const val MASK_COLOR = 0xFF1F2329.toInt()
-    private const val CORNER_RADIUS_PX = 6f
 
     /**
-     * Paints solid rounded mask rectangles onto [bitmap] on a background thread.
+     * Paints solid opaque mask rectangles onto [bitmap] on a background thread.
      * Coordinates in [maskRects] are in [sourceWidth] x [sourceHeight] view-root space.
+     * Fractional scaled bounds are rounded outward so no edge or corner pixels leak.
      */
     fun applyMasks(
         bitmap: Bitmap,
@@ -49,8 +51,10 @@ internal object BitmapMasker {
         }
         val scaleX = bitmap.width.toFloat() / sourceWidth.toFloat()
         val scaleY = bitmap.height.toFloat() / sourceHeight.toFloat()
+        val maxX = bitmap.width.toFloat()
+        val maxY = bitmap.height.toFloat()
         val canvas = Canvas(bitmap)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val paint = Paint().apply {
             color = MASK_COLOR
             style = Paint.Style.FILL
         }
@@ -60,14 +64,13 @@ internal object BitmapMasker {
                 continue
             }
             scaledRect.set(
-                (rect.left * scaleX).coerceIn(0f, bitmap.width.toFloat()),
-                (rect.top * scaleY).coerceIn(0f, bitmap.height.toFloat()),
-                (rect.right * scaleX).coerceIn(0f, bitmap.width.toFloat()),
-                (rect.bottom * scaleY).coerceIn(0f, bitmap.height.toFloat()),
+                floor(rect.left * scaleX).coerceIn(0f, maxX),
+                floor(rect.top * scaleY).coerceIn(0f, maxY),
+                ceil(rect.right * scaleX).coerceIn(0f, maxX),
+                ceil(rect.bottom * scaleY).coerceIn(0f, maxY),
             )
             if (scaledRect.width() > 0f && scaledRect.height() > 0f) {
-                val radius = minOf(CORNER_RADIUS_PX, scaledRect.width() / 4f, scaledRect.height() / 4f)
-                canvas.drawRoundRect(scaledRect, radius, radius, paint)
+                canvas.drawRect(scaledRect, paint)
             }
         }
     }

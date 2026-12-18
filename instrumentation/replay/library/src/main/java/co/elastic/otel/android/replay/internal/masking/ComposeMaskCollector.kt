@@ -22,12 +22,15 @@ import android.graphics.Rect
 import android.view.View
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.LayoutInfo
+import androidx.compose.ui.layout.ModifierInfo
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.semantics.SemanticsConfiguration
 import androidx.compose.ui.semantics.SemanticsProperties
 import co.elastic.otel.android.replay.ElasticSessionReplay
 import co.elastic.otel.android.replay.ReplayConfiguration
 import java.lang.reflect.Method
+import kotlin.math.ceil
+import kotlin.math.floor
 
 /**
  * This class is internal and is hence not for public use. Its APIs are unstable and can change at
@@ -36,6 +39,8 @@ import java.lang.reflect.Method
 internal object ComposeMaskCollector {
 
     const val ANDROID_COMPOSE_VIEW_CLASS = "androidx.compose.ui.platform.AndroidComposeView"
+
+    private class ReflectionMismatchException(message: String) : RuntimeException(message)
 
     /**
      * Collects mask rectangles for an `AndroidComposeView` in root-view coordinates.
@@ -53,6 +58,7 @@ internal object ComposeMaskCollector {
         if (composeBoundsInRoot.isEmpty) {
             return
         }
+        val collected = ArrayList<Rect>()
         try {
             val rootNode = getRootLayoutNode(composeView)
             if (rootNode == null) {
@@ -66,8 +72,9 @@ internal object ComposeMaskCollector {
                 rootOriginY = rootOriginY,
                 config = config,
                 inheritedTag = initialTag,
-                out = out,
+                out = collected,
             )
+            out.addAll(collected)
         } catch (_: Throwable) {
             // Fail closed when Compose internals differ or classes are missing.
             out.add(Rect(composeBoundsInRoot))
@@ -122,12 +129,11 @@ internal object ComposeMaskCollector {
         }
 
         val children = readChildren(node)
-        val childClip = visibleRect ?: clipRect
         for (child in children) {
             if (child != null) {
                 walkNode(
                     node = child,
-                    clipRect = childClip,
+                    clipRect = clipRect,
                     rootOriginX = rootOriginX,
                     rootOriginY = rootOriginY,
                     config = config,
@@ -140,14 +146,21 @@ internal object ComposeMaskCollector {
 
     private fun isNodeTransparent(node: Any): Boolean {
         val method = findMethod(node.javaClass, "isTransparent") ?: return false
-        return (method.invoke(node) as? Boolean) == true
+        val value = method.invoke(node)
+        if (value != null && value !is Boolean) {
+            throw ReflectionMismatchException("Unexpected isTransparent return type: ${value.javaClass.name}")
+        }
+        return value == true
     }
 
     private fun readSemantics(node: Any): SemanticsConfiguration? {
         val method = findMethod(node.javaClass, "getSemanticsConfiguration")
             ?: findMethod(node.javaClass, "getCollapsedSemantics\$ui_release")
             ?: findMethod(node.javaClass, "getCollapsedSemantics")
-        return method?.invoke(node) as? SemanticsConfiguration
+            ?: throw ReflectionMismatchException("Missing Compose semantics accessor on ${node.javaClass.name}")
+        val raw = method.invoke(node) ?: return null
+        return raw as? SemanticsConfiguration
+            ?: throw ReflectionMismatchException("Unexpected Compose semantics type: ${raw.javaClass.name}")
     }
 
     private fun readChildren(node: Any): List<Any?> {
@@ -155,12 +168,16 @@ internal object ComposeMaskCollector {
             ?: findMethod(node.javaClass, "getZSortedChildren")
             ?: findMethod(node.javaClass, "getChildren\$ui_release")
             ?: findMethod(node.javaClass, "getChildren")
-        val raw = method?.invoke(node) ?: return emptyList()
+            ?: throw ReflectionMismatchException("Missing Compose children accessor on ${node.javaClass.name}")
+        val raw = method.invoke(node)
+            ?: throw ReflectionMismatchException("Null Compose children collection on ${node.javaClass.name}")
         return when (raw) {
             is List<*> -> raw
             else -> {
                 val asMutableList = findMethod(raw.javaClass, "asMutableList")
-                (asMutableList?.invoke(raw) as? List<*>) ?: emptyList()
+                    ?: throw ReflectionMismatchException("Unsupported Compose children container: ${raw.javaClass.name}")
+                asMutableList.invoke(raw) as? List<*>
+                    ?: throw ReflectionMismatchException("asMutableList did not return List on ${raw.javaClass.name}")
             }
         }
     }
@@ -176,7 +193,9 @@ internal object ComposeMaskCollector {
         } else {
             val method = findMethod(node.javaClass, "getOuterCoordinator\$ui_release")
                 ?: findMethod(node.javaClass, "getCoordinates")
-            method?.invoke(node) as? LayoutCoordinates ?: return null
+                ?: throw ReflectionMismatchException("Missing Compose coordinates accessor on ${node.javaClass.name}")
+            method.invoke(node) as? LayoutCoordinates
+                ?: throw ReflectionMismatchException("Unexpected Compose coordinates value on ${node.javaClass.name}")
         }
         if (!coords.isAttached) {
             return null
@@ -186,10 +205,10 @@ internal object ComposeMaskCollector {
             return null
         }
         return Rect(
-            (bounds.left - rootOriginX).toInt(),
-            (bounds.top - rootOriginY).toInt(),
-            (bounds.right - rootOriginX).toInt(),
-            (bounds.bottom - rootOriginY).toInt(),
+            floor(bounds.left - rootOriginX).toInt(),
+            floor(bounds.top - rootOriginY).toInt(),
+            ceil(bounds.right - rootOriginX).toInt(),
+            ceil(bounds.bottom - rootOriginY).toInt(),
         )
     }
 
@@ -233,22 +252,29 @@ internal object ComposeMaskCollector {
     }
 
     private fun hasImagePainterModifier(node: Any, layoutInfo: LayoutInfo?): Boolean {
-        return try {
-            val modifiers = layoutInfo?.getModifierInfo() ?: run {
-                val getModifierInfo = findMethod(node.javaClass, "getModifierInfo") ?: return false
-                getModifierInfo.invoke(node) as? List<*> ?: return false
-            }
-            for (info in modifiers) {
-                val modMethod = info?.javaClass?.let { findMethod(it, "getModifier") }
-                val modifier = modMethod?.invoke(info) ?: continue
-                if (modifier.javaClass.name.contains("PainterElement")) {
-                    return true
-                }
-            }
-            false
-        } catch (_: Throwable) {
-            false
+        val modifiers = layoutInfo?.getModifierInfo() ?: run {
+            val getModifierInfo = findMethod(node.javaClass, "getModifierInfo")
+                ?: throw ReflectionMismatchException("Missing Compose getModifierInfo on ${node.javaClass.name}")
+            getModifierInfo.invoke(node) as? List<*>
+                ?: throw ReflectionMismatchException("Unexpected Compose getModifierInfo return type")
         }
+        for (info in modifiers) {
+            if (info == null) {
+                continue
+            }
+            val modifier = if (info is ModifierInfo) {
+                info.modifier
+            } else {
+                val modMethod = findMethod(info.javaClass, "getModifier")
+                    ?: throw ReflectionMismatchException("Missing ModifierInfo.getModifier on ${info.javaClass.name}")
+                modMethod.invoke(info)
+                    ?: throw ReflectionMismatchException("Null modifier from ${info.javaClass.name}")
+            }
+            if (modifier.javaClass.name.contains("PainterElement")) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun getRootLayoutNode(composeView: View): Any? {

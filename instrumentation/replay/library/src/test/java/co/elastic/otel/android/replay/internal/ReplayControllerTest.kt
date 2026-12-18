@@ -249,4 +249,106 @@ class ReplayControllerTest {
         delivered.forEach { it.bitmap.recycle() }
         capturer.close()
     }
+
+    @Test
+    fun `FrameCapturer detects pixel changes between sampled grid points and resets dedup on resume`() {
+        val delivered = mutableListOf<CapturedFrame>()
+        val capturer = FrameCapturer(
+            mainHandler = Handler(Looper.getMainLooper()),
+            workerHandler = Handler(Looper.getMainLooper()),
+            rootWindowProvider = { null },
+            screenNameProvider = { "TestScreen" },
+            onFrameCaptured = { delivered.add(it) },
+        )
+        capturer.start(ReplayConfiguration(enabled = true))
+
+        // On 128x128, sampled grid step is 8 (0, 8, 16, 24...). Pixel (19, 19) is strictly between grid points.
+        val base = Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
+        val interiorChange = Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.WHITE)
+            setPixel(19, 19, Color.RED)
+        }
+        assertThat(capturer.deliverIfChanged(base, 100L, 256, 256, "TestScreen")).isTrue()
+        assertThat(capturer.deliverIfChanged(interiorChange, 200L, 256, 256, "TestScreen")).isTrue()
+
+        // Pause and resume must clear dedup state so an identical frame is delivered for the new video.
+        capturer.pause()
+        capturer.resume()
+        val afterResume = Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.WHITE)
+            setPixel(19, 19, Color.RED)
+        }
+        assertThat(capturer.deliverIfChanged(afterResume, 300L, 256, 256, "TestScreen")).isTrue()
+        assertThat(delivered).hasSize(3)
+        delivered.forEach { it.bitmap.recycle() }
+        capturer.close()
+    }
+
+    @Test
+    fun `rejects frames arriving while paused or with stale pre-pause captureGeneration`() {
+        val exporter = InMemoryLogRecordExporter.create()
+        val otel = OpenTelemetrySdk.builder()
+            .setLoggerProvider(
+                SdkLoggerProvider.builder()
+                    .addLogRecordProcessor(SimpleLogRecordProcessor.create(exporter))
+                    .build(),
+            )
+            .build()
+        val controller = ReplayController(
+            application = RuntimeEnvironment.getApplication(),
+            openTelemetry = otel,
+            sessionObserver = FakeSessionObserver("00000000-0000-0000-0000-000000000001"),
+            sinkFactory = { _, emitter -> FakeReplaySink(emitter) },
+            apiLevelProvider = { 33 },
+        )
+        controller.updateConfiguration(ReplayConfiguration(enabled = true))
+        val genBeforePause = controller.getRecordingGeneration()
+
+        controller.pause()
+        val pausedBitmap = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888)
+        controller.handleFrame(
+            CapturedFrame(
+                bitmap = pausedBitmap,
+                timestampMs = 1_000L,
+                sourceWidth = 64,
+                sourceHeight = 64,
+                screenName = "MainActivity",
+                captureGeneration = genBeforePause,
+            ),
+        )
+        assertThat(pausedBitmap.isRecycled).isTrue()
+
+        // After resume, a stale frame from genBeforePause must still be rejected.
+        controller.resume()
+        val staleBitmap = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888)
+        controller.handleFrame(
+            CapturedFrame(
+                bitmap = staleBitmap,
+                timestampMs = 1_100L,
+                sourceWidth = 64,
+                sourceHeight = 64,
+                screenName = "MainActivity",
+                captureGeneration = genBeforePause,
+            ),
+        )
+        assertThat(staleBitmap.isRecycled).isTrue()
+
+        // A fresh frame with the new generation is accepted.
+        val freshBitmap = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888)
+        controller.handleFrame(
+            CapturedFrame(
+                bitmap = freshBitmap,
+                timestampMs = 1_200L,
+                sourceWidth = 64,
+                sourceHeight = 64,
+                screenName = "MainActivity",
+                captureGeneration = controller.getRecordingGeneration(),
+            ),
+        )
+        controller.flush()
+        controller.close()
+
+        val events = exporter.finishedLogRecordItems.filter { it.eventName == "elastic.replay.event" }
+        assertThat(events).hasSize(1)
+    }
 }

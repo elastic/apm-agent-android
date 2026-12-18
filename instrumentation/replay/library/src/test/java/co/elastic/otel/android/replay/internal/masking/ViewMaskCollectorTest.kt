@@ -374,6 +374,7 @@ class ViewMaskCollectorTest {
         private val bounds: androidx.compose.ui.geometry.Rect,
         private val semantics: SemanticsConfiguration,
         private val children: List<FakeComposeNode> = emptyList(),
+        private val modifiers: List<Any> = emptyList(),
     ) {
         @Suppress("unused")
         fun getSemanticsConfiguration(): SemanticsConfiguration = semantics
@@ -383,6 +384,146 @@ class ViewMaskCollectorTest {
 
         @Suppress("unused")
         fun getCoordinates(): LayoutCoordinates = FakeLayoutCoordinates(bounds)
+
+        @Suppress("unused")
+        fun getModifierInfo(): List<Any> = modifiers
+    }
+
+    private class FakeComposeViewWithRoot(
+        context: android.content.Context,
+        private val rootNode: Any,
+    ) : View(context) {
+        @Suppress("unused")
+        fun getRoot(): Any = rootNode
+    }
+
+    @Test
+    fun `ComposeMaskCollector fails closed when reflection accessors are missing or incompatible`() {
+        val context = RuntimeEnvironment.getApplication()
+        val bounds = Rect(20, 40, 320, 540)
+
+        // Node missing getSemanticsConfiguration / getCollapsedSemantics
+        val missingSemanticsNode = object {
+            @Suppress("unused")
+            fun getChildrenInfo(): List<Any> = emptyList()
+            @Suppress("unused")
+            fun getCoordinates(): LayoutCoordinates = FakeLayoutCoordinates(
+                androidx.compose.ui.geometry.Rect(20f, 40f, 320f, 540f),
+            )
+            @Suppress("unused")
+            fun getModifierInfo(): List<Any> = emptyList()
+        }
+        val outMissingSemantics = mutableListOf<Rect>()
+        ComposeMaskCollector.collect(
+            composeView = FakeComposeViewWithRoot(context, missingSemanticsNode),
+            composeBoundsInRoot = bounds,
+            rootOriginX = 0,
+            rootOriginY = 0,
+            config = ReplayConfiguration(enabled = true),
+            out = outMissingSemantics,
+        )
+        assertThat(outMissingSemantics).containsExactly(bounds)
+
+        // Node missing children accessor
+        val missingChildrenNode = object {
+            @Suppress("unused")
+            fun getSemanticsConfiguration(): SemanticsConfiguration = SemanticsConfiguration()
+            @Suppress("unused")
+            fun getCoordinates(): LayoutCoordinates = FakeLayoutCoordinates(
+                androidx.compose.ui.geometry.Rect(20f, 40f, 320f, 540f),
+            )
+            @Suppress("unused")
+            fun getModifierInfo(): List<Any> = emptyList()
+        }
+        val outMissingChildren = mutableListOf<Rect>()
+        ComposeMaskCollector.collect(
+            composeView = FakeComposeViewWithRoot(context, missingChildrenNode),
+            composeBoundsInRoot = bounds,
+            rootOriginX = 0,
+            rootOriginY = 0,
+            config = ReplayConfiguration(enabled = true),
+            out = outMissingChildren,
+        )
+        assertThat(outMissingChildren).containsExactly(bounds)
+
+        // Node missing getModifierInfo while maskAllImages=true
+        val missingModifierNode = object {
+            @Suppress("unused")
+            fun getSemanticsConfiguration(): SemanticsConfiguration = SemanticsConfiguration()
+            @Suppress("unused")
+            fun getChildrenInfo(): List<Any> = emptyList()
+            @Suppress("unused")
+            fun getCoordinates(): LayoutCoordinates = FakeLayoutCoordinates(
+                androidx.compose.ui.geometry.Rect(20f, 40f, 320f, 540f),
+            )
+        }
+        val outMissingModifier = mutableListOf<Rect>()
+        ComposeMaskCollector.collect(
+            composeView = FakeComposeViewWithRoot(context, missingModifierNode),
+            composeBoundsInRoot = bounds,
+            rootOriginX = 0,
+            rootOriginY = 0,
+            config = ReplayConfiguration(enabled = true, maskAllImages = true),
+            out = outMissingModifier,
+        )
+        assertThat(outMissingModifier).containsExactly(bounds)
+    }
+
+    @Test
+    fun `ViewMaskCollector accounts for view scale and rotation transforms`() {
+        val context = RuntimeEnvironment.getApplication()
+        val root = FrameLayout(context)
+        val password = EditText(context).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        root.addView(password)
+
+        layoutView(root, 0, 0, 400, 400)
+        layoutView(password, 50, 50, 150, 100)
+        password.pivotX = 0f
+        password.pivotY = 0f
+        password.scaleX = 2f
+        password.scaleY = 2f
+
+        val rects = ViewMaskCollector.collect(root, ReplayConfiguration(enabled = true))
+        // 100x50 at (50,50) scaled 2x about (0,0) -> (50,50)-(250,150)
+        assertThat(rects).containsExactly(Rect(50, 50, 250, 150))
+
+        // Rotate 90 degrees about center (50, 25): 100x50 -> 50x100 centered at (100, 75) -> (75, 25)-(125, 125)
+        password.scaleX = 1f
+        password.scaleY = 1f
+        password.pivotX = 50f
+        password.pivotY = 25f
+        password.rotation = 90f
+        val rotatedRects = ViewMaskCollector.collect(root, ReplayConfiguration(enabled = true))
+        assertThat(rotatedRects).containsExactly(Rect(75, 25, 125, 125))
+    }
+
+    @Test
+    fun `ViewMaskCollector honors unclipped child overflow when clipChildren is false`() {
+        val context = RuntimeEnvironment.getApplication()
+        val root = FrameLayout(context)
+        val container = FrameLayout(context).apply {
+            clipChildren = false
+        }
+        val overflowingPassword = EditText(context).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        container.addView(overflowingPassword)
+        root.addView(container)
+
+        layoutView(root, 0, 0, 400, 400)
+        layoutView(container, 10, 10, 110, 60)
+        // Child extends to x=260, well outside container right=110.
+        layoutView(overflowingPassword, 0, 0, 250, 50)
+
+        val unclippedRects = ViewMaskCollector.collect(root, ReplayConfiguration(enabled = true))
+        assertThat(unclippedRects).containsExactly(Rect(10, 10, 260, 60))
+
+        // With clipChildren=true, child is clipped to container bounds.
+        container.clipChildren = true
+        val clippedRects = ViewMaskCollector.collect(root, ReplayConfiguration(enabled = true))
+        assertThat(clippedRects).containsExactly(Rect(10, 10, 110, 60))
     }
 
     private class FakeLayoutCoordinates(
@@ -421,8 +562,24 @@ class ViewMaskCollectorTest {
             sourceHeight = 200,
         )
 
+        // All four corners and center must be fully opaque (no rounded-corner leakage).
+        assertThat(bitmap.getPixel(0, 0)).isNotEqualTo(Color.WHITE)
+        assertThat(bitmap.getPixel(49, 0)).isNotEqualTo(Color.WHITE)
+        assertThat(bitmap.getPixel(0, 49)).isNotEqualTo(Color.WHITE)
+        assertThat(bitmap.getPixel(49, 49)).isNotEqualTo(Color.WHITE)
         assertThat(bitmap.getPixel(25, 25)).isNotEqualTo(Color.WHITE)
         assertThat(bitmap.getPixel(75, 75)).isEqualTo(Color.WHITE)
+
+        // Fractional scaled bounds (101..103 -> 50.5..51.5) must round outward to cover pixels 50 and 51.
+        BitmapMasker.applyMasks(
+            bitmap = bitmap,
+            maskRects = listOf(Rect(101, 101, 103, 103)),
+            sourceWidth = 200,
+            sourceHeight = 200,
+        )
+        assertThat(bitmap.getPixel(50, 50)).isNotEqualTo(Color.WHITE)
+        assertThat(bitmap.getPixel(51, 51)).isNotEqualTo(Color.WHITE)
+        assertThat(bitmap.getPixel(52, 52)).isEqualTo(Color.WHITE)
         bitmap.recycle()
 
         val secure = BitmapMasker.createSecurePlaceholder(32, 32)

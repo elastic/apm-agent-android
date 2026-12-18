@@ -70,8 +70,10 @@ class ManagedElasticOtelAgent private constructor(
         listener: SessionObserver.SessionRotationListener
     ): java.io.Closeable {
         val delegate = object : SessionManager.Listener {
-            override fun onSessionChanged() {
-                listener.onSessionRotated(features.sessionManager.peekSessionId())
+            override fun onSessionChanged() = Unit
+
+            override fun onSessionChanged(sessionId: String?) {
+                listener.onSessionRotated(sessionId)
             }
         }
         features.sessionManager.addListener(delegate)

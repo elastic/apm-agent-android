@@ -89,4 +89,35 @@ class ScreenNameTrackerTest {
         controller.pause().stop().destroy()
         tracker.close()
     }
+
+    class SecondActivity : Activity()
+
+    @Test
+    fun `unmatched stop from pre-existing activity does not background a newly started activity`() {
+        val foregroundEvents = mutableListOf<Boolean>()
+        // Activity A is already resumed before replay (and ScreenNameTracker) starts.
+        val activityA = Robolectric.buildActivity(SampleActivity::class.java).create().start().resume()
+
+        val tracker = ScreenNameTracker(
+            application = RuntimeEnvironment.getApplication(),
+            onForegroundChanged = { foregroundEvents.add(it) },
+        )
+        tracker.start()
+
+        // Activity A launches Activity B -> B starts & resumes, then A stops.
+        val activityB = Robolectric.buildActivity(SecondActivity::class.java).create().start().resume()
+        activityA.pause().stop()
+
+        assertThat(tracker.isInForeground()).isTrue()
+        assertThat(foregroundEvents).containsExactly(true)
+
+        // Only when B stops does the app enter background.
+        activityB.pause().stop()
+        assertThat(tracker.isInForeground()).isFalse()
+        assertThat(foregroundEvents).containsExactly(true, false)
+
+        activityA.destroy()
+        activityB.destroy()
+        tracker.close()
+    }
 }

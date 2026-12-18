@@ -29,7 +29,6 @@ import androidx.fragment.app.FragmentManager
 import java.io.Closeable
 import java.lang.ref.WeakReference
 import java.util.WeakHashMap
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -42,10 +41,11 @@ internal class ScreenNameTracker(
     private val onActivityWindowResumed: (View, Window) -> Unit = { _, _ -> },
 ) : Application.ActivityLifecycleCallbacks, Closeable {
 
+    private val lifecycleLock = Any()
     private val manualOverride = AtomicReference<String?>(null)
     private val currentAutoScreen = AtomicReference<String?>(null)
     private val activeActivityRef = AtomicReference<WeakReference<Activity>?>(null)
-    private val startedActivities = AtomicInteger(0)
+    private val startedActivities = WeakHashMap<Activity, Boolean>()
     private val fragmentCallbacks = WeakHashMap<Activity, Any>()
     private var registered = false
 
@@ -64,7 +64,9 @@ internal class ScreenNameTracker(
         manualOverride.set(screenName?.takeIf { it.isNotBlank() })
     }
 
-    fun isInForeground(): Boolean = startedActivities.get() > 0
+    fun isInForeground(): Boolean = synchronized(lifecycleLock) {
+        startedActivities.isNotEmpty()
+    }
 
     fun getResumedActivityWindow(): Pair<View, Window>? {
         val activity = activeActivityRef.get()?.get() ?: return null
@@ -81,13 +83,25 @@ internal class ScreenNameTracker(
     }
 
     override fun onActivityStarted(activity: Activity) {
-        val count = startedActivities.incrementAndGet()
-        if (count == 1) {
+        val becameForeground = synchronized(lifecycleLock) {
+            val wasEmpty = startedActivities.isEmpty()
+            startedActivities[activity] = true
+            wasEmpty
+        }
+        if (becameForeground) {
             onForegroundChanged(true)
         }
     }
 
     override fun onActivityResumed(activity: Activity) {
+        val becameForeground = synchronized(lifecycleLock) {
+            val wasEmpty = startedActivities.isEmpty()
+            startedActivities[activity] = true
+            wasEmpty
+        }
+        if (becameForeground) {
+            onForegroundChanged(true)
+        }
         registerFragmentCallbacksIfAvailable(activity)
         activeActivityRef.set(WeakReference(activity))
         currentAutoScreen.set(activity.javaClass.simpleName)
@@ -101,9 +115,13 @@ internal class ScreenNameTracker(
     override fun onActivityPaused(activity: Activity) = Unit
 
     override fun onActivityStopped(activity: Activity) {
-        val count = startedActivities.decrementAndGet().coerceAtLeast(0)
-        startedActivities.set(count)
-        if (count == 0) {
+        // Track started activities by identity so an unmatched stop from an activity resumed
+        // before replay was enabled cannot decrement another visible activity's count.
+        val becameBackground = synchronized(lifecycleLock) {
+            startedActivities.remove(activity)
+            startedActivities.isEmpty()
+        }
+        if (becameBackground) {
             onForegroundChanged(false)
         }
     }
@@ -111,6 +129,9 @@ internal class ScreenNameTracker(
     override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
 
     override fun onActivityDestroyed(activity: Activity) {
+        synchronized(lifecycleLock) {
+            startedActivities.remove(activity)
+        }
         unregisterFragmentCallbacksIfAvailable(activity)
     }
 
@@ -118,6 +139,9 @@ internal class ScreenNameTracker(
         if (registered) {
             application.unregisterActivityLifecycleCallbacks(this)
             registered = false
+        }
+        synchronized(lifecycleLock) {
+            startedActivities.clear()
         }
         synchronized(fragmentCallbacks) {
             val entries = fragmentCallbacks.entries.toList()

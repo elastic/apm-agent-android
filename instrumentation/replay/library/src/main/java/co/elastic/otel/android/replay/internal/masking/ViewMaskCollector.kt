@@ -18,7 +18,9 @@
  */
 package co.elastic.otel.android.replay.internal.masking
 
+import android.graphics.Matrix
 import android.graphics.Rect
+import android.graphics.RectF
 import android.text.InputType
 import android.view.SurfaceView
 import android.view.TextureView
@@ -30,6 +32,8 @@ import android.widget.ImageView
 import android.widget.TextView
 import co.elastic.otel.android.replay.ElasticSessionReplay
 import co.elastic.otel.android.replay.ReplayConfiguration
+import kotlin.math.ceil
+import kotlin.math.floor
 
 /**
  * This class is internal and is hence not for public use. Its APIs are unstable and can change at
@@ -56,11 +60,15 @@ internal object ViewMaskCollector {
         val rootLocation = IntArray(2)
         rootView.getLocationInWindow(rootLocation)
         val rootBounds = Rect(0, 0, rootWidth, rootHeight)
+        val rootMatrix = Matrix()
+        val localRootMatrix = rootView.matrix
+        if (localRootMatrix != null && !localRootMatrix.isIdentity) {
+            rootMatrix.set(localRootMatrix)
+        }
         val out = ArrayList<Rect>()
         walk(
             view = rootView,
-            viewLeftInRoot = 0,
-            viewTopInRoot = 0,
+            viewMatrix = rootMatrix,
             clipRect = rootBounds,
             rootOriginX = rootLocation[0],
             rootOriginY = rootLocation[1],
@@ -73,8 +81,7 @@ internal object ViewMaskCollector {
 
     private fun walk(
         view: View,
-        viewLeftInRoot: Int,
-        viewTopInRoot: Int,
+        viewMatrix: Matrix,
         clipRect: Rect,
         rootOriginX: Int,
         rootOriginY: Int,
@@ -82,14 +89,30 @@ internal object ViewMaskCollector {
         inheritedTag: TagOverride,
         out: MutableList<Rect>,
     ) {
-        if (view.visibility != View.VISIBLE || view.alpha <= 0f || view.width <= 0 || view.height <= 0) {
+        if (view.visibility != View.VISIBLE || view.alpha <= 0f) {
             return
         }
 
-        val left = viewLeftInRoot
-        val top = viewTopInRoot
-        val viewRect = Rect(left, top, left + view.width, top + view.height)
-        if (!viewRect.intersect(clipRect) || viewRect.isEmpty) {
+        val allowsUnclippedChildren = view is ViewGroup && !view.clipChildren
+        val hasSize = view.width > 0 && view.height > 0
+        if (!hasSize && !allowsUnclippedChildren) {
+            return
+        }
+
+        val clippedSelfRect = if (hasSize) {
+            val mapped = mapRectOutward(
+                matrix = viewMatrix,
+                left = 0f,
+                top = 0f,
+                right = view.width.toFloat(),
+                bottom = view.height.toFloat(),
+            )
+            if (mapped.intersect(clipRect) && !mapped.isEmpty) mapped else null
+        } else {
+            null
+        }
+
+        if (clippedSelfRect == null && !allowsUnclippedChildren) {
             return
         }
 
@@ -100,14 +123,20 @@ internal object ViewMaskCollector {
         }
 
         if (tagOverride == TagOverride.MASK) {
-            out.add(viewRect)
-            return
+            if (clippedSelfRect != null) {
+                out.add(clippedSelfRect)
+            }
+            if (!allowsUnclippedChildren) {
+                return
+            }
         }
 
-        if (view.javaClass.name == ComposeMaskCollector.ANDROID_COMPOSE_VIEW_CLASS) {
+        if (clippedSelfRect != null &&
+            view.javaClass.name == ComposeMaskCollector.ANDROID_COMPOSE_VIEW_CLASS
+        ) {
             ComposeMaskCollector.collect(
                 composeView = view,
-                composeBoundsInRoot = viewRect,
+                composeBoundsInRoot = clippedSelfRect,
                 rootOriginX = rootOriginX,
                 rootOriginY = rootOriginY,
                 config = config,
@@ -118,32 +147,32 @@ internal object ViewMaskCollector {
         }
 
         // Password fields stay masked even inside an UNMASK subtree or if explicitly tagged UNMASK.
-        if (view is EditText && isPasswordInput(view.inputType)) {
-            out.add(viewRect)
+        if (clippedSelfRect != null && view is EditText && isPasswordInput(view.inputType)) {
+            out.add(clippedSelfRect)
             return
         }
 
-        if (tagOverride != TagOverride.UNMASK) {
+        if (clippedSelfRect != null && tagOverride != TagOverride.UNMASK && tagOverride != TagOverride.MASK) {
             when {
                 view is WebView || view is SurfaceView || view is TextureView -> {
-                    out.add(viewRect)
+                    out.add(clippedSelfRect)
                     return
                 }
                 view is EditText -> {
                     if (config.maskAllInputs || config.maskAllText) {
-                        out.add(viewRect)
+                        out.add(clippedSelfRect)
                         return
                     }
                 }
                 view is TextView -> {
                     if (config.maskAllText && !view.text.isNullOrEmpty()) {
-                        collectTextViewRects(view, left, top, viewRect, out)
+                        collectTextViewRects(view, viewMatrix, clippedSelfRect, out)
                         return
                     }
                 }
                 view is ImageView -> {
                     if (config.maskAllImages && view.drawable != null) {
-                        out.add(viewRect)
+                        out.add(clippedSelfRect)
                         return
                     }
                 }
@@ -151,16 +180,29 @@ internal object ViewMaskCollector {
         }
 
         if (view is ViewGroup) {
+            val childClip = if (allowsUnclippedChildren) {
+                clipRect
+            } else {
+                clippedSelfRect ?: return
+            }
             val childCount = view.childCount
             val scrollX = view.scrollX
             val scrollY = view.scrollY
             for (i in 0 until childCount) {
                 val child = view.getChildAt(i) ?: continue
+                val childMatrix = Matrix(viewMatrix)
+                childMatrix.preTranslate(
+                    (child.left - scrollX).toFloat(),
+                    (child.top - scrollY).toFloat(),
+                )
+                val localMatrix = child.matrix
+                if (localMatrix != null && !localMatrix.isIdentity) {
+                    childMatrix.preConcat(localMatrix)
+                }
                 walk(
                     view = child,
-                    viewLeftInRoot = left + child.left - scrollX + child.translationX.toInt(),
-                    viewTopInRoot = top + child.top - scrollY + child.translationY.toInt(),
-                    clipRect = viewRect,
+                    viewMatrix = childMatrix,
+                    clipRect = childClip,
                     rootOriginX = rootOriginX,
                     rootOriginY = rootOriginY,
                     config = config,
@@ -173,8 +215,7 @@ internal object ViewMaskCollector {
 
     private fun collectTextViewRects(
         textView: TextView,
-        rawLeft: Int,
-        rawTop: Int,
+        viewMatrix: Matrix,
         clippedViewRect: Rect,
         out: MutableList<Rect>,
     ) {
@@ -183,18 +224,18 @@ internal object ViewMaskCollector {
             out.add(clippedViewRect)
             return
         }
-        val offsetX = rawLeft + textView.totalPaddingLeft - textView.scrollX
-        val offsetY = rawTop + textView.totalPaddingTop - textView.scrollY
+        val offsetX = (textView.totalPaddingLeft - textView.scrollX).toFloat()
+        val offsetY = (textView.totalPaddingTop - textView.scrollY).toFloat()
         var addedAny = false
         for (line in 0 until layout.lineCount) {
-            val lineLeft = offsetX + layout.getLineLeft(line).toInt()
-            val lineRight = offsetX + layout.getLineRight(line).toInt()
-            val lineTop = offsetY + layout.getLineTop(line)
-            val lineBottom = offsetY + layout.getLineBottom(line)
+            val lineLeft = offsetX + layout.getLineLeft(line)
+            val lineRight = offsetX + layout.getLineRight(line)
+            val lineTop = offsetY + layout.getLineTop(line).toFloat()
+            val lineBottom = offsetY + layout.getLineBottom(line).toFloat()
             if (lineRight <= lineLeft || lineBottom <= lineTop) {
                 continue
             }
-            val lineRect = Rect(lineLeft, lineTop, lineRight, lineBottom)
+            val lineRect = mapRectOutward(viewMatrix, lineLeft, lineTop, lineRight, lineBottom)
             if (lineRect.intersect(clippedViewRect) && !lineRect.isEmpty) {
                 out.add(lineRect)
                 addedAny = true
@@ -203,6 +244,23 @@ internal object ViewMaskCollector {
         if (!addedAny) {
             out.add(clippedViewRect)
         }
+    }
+
+    private fun mapRectOutward(
+        matrix: Matrix,
+        left: Float,
+        top: Float,
+        right: Float,
+        bottom: Float,
+    ): Rect {
+        val rectF = RectF(left, top, right, bottom)
+        matrix.mapRect(rectF)
+        return Rect(
+            floor(rectF.left).toInt(),
+            floor(rectF.top).toInt(),
+            ceil(rectF.right).toInt(),
+            ceil(rectF.bottom).toInt(),
+        )
     }
 
     internal fun isPasswordInput(inputType: Int): Boolean {

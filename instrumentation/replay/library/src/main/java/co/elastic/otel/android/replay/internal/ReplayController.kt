@@ -64,6 +64,7 @@ internal class ReplayController(
     private var manuallyPaused: Boolean = false
     private var inForeground: Boolean = true
     private var active: Boolean = false
+    private var recordingGeneration: Long = 1L
 
     private var currentSessionId: String? = null
     private var currentSegmentId: String? = null
@@ -79,6 +80,17 @@ internal class ReplayController(
     private var sessionSubscription: Closeable? = null
 
     fun updateConfiguration(newConfig: ReplayConfiguration) {
+        if (closed.get()) {
+            return
+        }
+        // Query sessionObserver outside controller lock to prevent lock-order inversion with SessionManager.
+        val observedSessionId = if (newConfig.enabled && isApiSupported()) {
+            sessionObserver?.getCurrentSessionId()
+        } else {
+            null
+        }
+
+        var startedNow = false
         synchronized(lock) {
             if (closed.get()) {
                 return
@@ -108,17 +120,26 @@ internal class ReplayController(
             }
 
             if (!active) {
-                startLocked(newConfig)
+                startLocked(newConfig, observedSessionId)
+                startedNow = true
             } else if (sinkConfigChanged) {
                 teardownLocked()
-                startLocked(newConfig)
+                startLocked(newConfig, observedSessionId)
+                startedNow = true
             } else {
                 frameCapturer?.updateConfiguration(newConfig)
-                val sessionId = sessionObserver?.getCurrentSessionId() ?: currentSessionId
+                val sessionId = observedSessionId ?: currentSessionId
                 val shouldSampleNow = ReplaySampler.shouldSample(sessionId, newConfig.sampleRate)
                 if (shouldSampleNow != sessionSampled) {
                     beginSessionSegmentLocked(sessionId, force = true)
                 }
+            }
+        }
+
+        if (startedNow && !closed.get()) {
+            val latestSessionId = sessionObserver?.getCurrentSessionId()
+            if (latestSessionId != null && latestSessionId != observedSessionId) {
+                onSessionRotated(latestSessionId)
             }
         }
     }
@@ -132,6 +153,7 @@ internal class ReplayController(
     fun pause() {
         synchronized(lock) {
             manuallyPaused = true
+            recordingGeneration++
             frameCapturer?.pause()
             postToWorkerLocked { sink?.flush() }
         }
@@ -141,6 +163,7 @@ internal class ReplayController(
         synchronized(lock) {
             manuallyPaused = false
             if (active && sessionSampled && inForeground) {
+                recordingGeneration++
                 frameCapturer?.resume()
             }
         }
@@ -185,11 +208,15 @@ internal class ReplayController(
 
     internal fun getCurrentSegmentId(): String? = synchronized(lock) { currentSegmentId }
 
+    internal fun getRecordingGeneration(): Long = synchronized(lock) { recordingGeneration }
+
     internal fun handleFrame(frame: CapturedFrame) {
         val targetSink: ReplaySink?
         val handler: Handler?
         synchronized(lock) {
-            if (!active || !sessionSampled) {
+            if (!active || !sessionSampled || manuallyPaused || !inForeground ||
+                (frame.captureGeneration != 0L && frame.captureGeneration != recordingGeneration)
+            ) {
                 frame.bitmap.recycle()
                 return
             }
@@ -246,11 +273,12 @@ internal class ReplayController(
         }
     }
 
-    private fun startLocked(activeConfig: ReplayConfiguration) {
+    private fun startLocked(activeConfig: ReplayConfiguration, initialSessionId: String?) {
         val thread = HandlerThread("elastic-replay-worker").apply { start() }
         val handler = Handler(thread.looper)
         val logEmitter = ReplayLogEmitter.create(openTelemetry, activeConfig.maxChunkBytes)
-        val activeSink = sinkFactory?.invoke(activeConfig, logEmitter) ?: createDefaultSink(activeConfig, logEmitter)
+        val activeSink = sinkFactory?.invoke(activeConfig, logEmitter)
+            ?: createDefaultSink(activeConfig, logEmitter, handler)
 
         val watcher = WindowWatcher(
             onDraw = { frameCapturer?.markDirty() },
@@ -270,6 +298,7 @@ internal class ReplayController(
             screenNameProvider = { tracker.getScreenName() },
             onFrameCaptured = { frame -> handleFrame(frame) },
             clockMs = clockMs,
+            recordingGenerationProvider = { getRecordingGeneration() },
         )
 
         workerThread = thread
@@ -288,7 +317,6 @@ internal class ReplayController(
             onSessionRotated(rotatedSessionId)
         }
 
-        val initialSessionId = sessionObserver?.getCurrentSessionId()
         beginSessionSegmentLocked(initialSessionId)
         capturer.start(activeConfig)
         if (!sessionSampled || manuallyPaused || !inForeground) {
@@ -303,6 +331,7 @@ internal class ReplayController(
         if (!force && effectiveSessionId == currentSessionId) {
             return
         }
+        recordingGeneration++
         currentSessionId = effectiveSessionId
         sessionSampled = ReplaySampler.shouldSample(effectiveSessionId, config.sampleRate)
         frameCapturer?.resetDedupState()
@@ -346,9 +375,11 @@ internal class ReplayController(
                 return
             }
             if (!foreground) {
+                recordingGeneration++
                 frameCapturer?.pause()
                 postToWorkerLocked { sink?.flush() }
             } else if (sessionSampled && !manuallyPaused) {
+                recordingGeneration++
                 frameCapturer?.resume()
             }
         }
@@ -374,12 +405,15 @@ internal class ReplayController(
     private fun createDefaultSink(
         activeConfig: ReplayConfiguration,
         logEmitter: ReplayLogEmitter,
+        scheduler: Handler,
     ): ReplaySink {
         return Mp4VideoSink(
             cacheDir = application.cacheDir,
             emitter = logEmitter,
             config = activeConfig,
             apiLevelProvider = apiLevelProvider,
+            scheduler = scheduler,
+            clockMs = clockMs,
         )
     }
 
@@ -392,6 +426,7 @@ internal class ReplayController(
     private fun teardownLocked() {
         active = false
         sessionSampled = false
+        recordingGeneration++
         currentSegmentId = null
         currentSessionId = null
 

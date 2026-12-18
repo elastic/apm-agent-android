@@ -30,8 +30,11 @@ import co.elastic.otel.android.testutils.DummySntpClient
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.spyk
+import io.opentelemetry.api.common.AttributeKey
 import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import org.assertj.core.api.Assertions.assertThat
@@ -117,6 +120,111 @@ class SessionObserverAndReplayBypassTest {
         val exported = inMemoryExporters.getFinishedLogRecords()
         assertThat(exported).hasSize(1)
         assertThat(exported.first().eventName).isEqualTo("elastic.replay.event")
+    }
+
+    @Test
+    fun `explicit capture session id is preserved across session rotation`() {
+        val idleLimitMs = TimeUnit.MINUTES.toMillis(30)
+        val nowMs = AtomicLong(idleLimitMs)
+        val timeProvider = spyk(SystemTimeProvider())
+        every { timeProvider.getCurrentTimeMillis() }.answers { nowMs.get() }
+
+        val idGenerator = mockk<SessionIdGenerator>()
+        every { idGenerator.generate() }.returnsMany("session-A", "session-B")
+
+        val created = initialize(
+            sessionIdGenerator = idGenerator,
+            systemTimeProvider = timeProvider,
+        )
+        agent = created
+
+        await.atMost(Duration.ofSeconds(2)).until {
+            created.getExporterGateManager().allGatesAreOpen()
+        }
+
+        assertThat(created.getCurrentSessionId()).isEqualTo("session-A")
+        // Rotate to session-B before emitting a flushed replay event belonging to session-A.
+        nowMs.addAndGet(idleLimitMs + 1_000L)
+        assertThat(created.getCurrentSessionId()).isEqualTo("session-B")
+
+        val sessionIdKey = AttributeKey.stringKey("session.id")
+        val logger = created.getOpenTelemetry().logsBridge.get("test.replay")
+        logger.logRecordBuilder()
+            .setEventName("elastic.replay.event")
+            .setAttribute(sessionIdKey, "session-A")
+            .setBody("{\"type\":5}")
+            .emit()
+        logger.logRecordBuilder()
+            .setBody("log without explicit session id")
+            .emit()
+
+        await.atMost(Duration.ofSeconds(2)).until {
+            inMemoryExporters.getFinishedLogRecords().size == 2
+        }
+
+        val records = inMemoryExporters.getFinishedLogRecords()
+        val replayRecord = records.first { it.eventName == "elastic.replay.event" }
+        val defaultRecord = records.first { it.eventName != "elastic.replay.event" }
+        assertThat(replayRecord.attributes.get(sessionIdKey)).isEqualTo("session-A")
+        assertThat(defaultRecord.attributes.get(sessionIdKey)).isEqualTo("session-B")
+    }
+
+    @Test
+    fun `session rotation callback does not deadlock with concurrent getCurrentSessionId`() {
+        val idleLimitMs = TimeUnit.MINUTES.toMillis(30)
+        val nowMs = AtomicLong(idleLimitMs)
+        val timeProvider = spyk(SystemTimeProvider())
+        every { timeProvider.getCurrentTimeMillis() }.answers { nowMs.get() }
+
+        val idGenerator = mockk<SessionIdGenerator>()
+        var seq = 0
+        every { idGenerator.generate() }.answers { "session-${++seq}" }
+
+        val created = initialize(
+            sessionIdGenerator = idGenerator,
+            systemTimeProvider = timeProvider,
+        )
+        agent = created
+
+        val listenerLock = Any()
+        val observed = CopyOnWriteArrayList<String?>()
+        val subscription = created.addSessionRotationListener { rotated ->
+            synchronized(listenerLock) {
+                observed.add(rotated)
+            }
+        }
+
+        val executor = Executors.newFixedThreadPool(2)
+        val done = CountDownLatch(2)
+        executor.submit {
+            try {
+                repeat(50) {
+                    nowMs.addAndGet(idleLimitMs + 1_000L)
+                    created.getCurrentSessionId()
+                }
+            } finally {
+                done.countDown()
+            }
+        }
+        executor.submit {
+            try {
+                repeat(50) {
+                    val id = created.getCurrentSessionId()
+                    synchronized(listenerLock) {
+                        assertThat(id).isNotNull()
+                    }
+                }
+            } finally {
+                done.countDown()
+            }
+        }
+        try {
+            assertThat(done.await(5, TimeUnit.SECONDS)).isTrue()
+            assertThat(observed).isNotEmpty()
+        } finally {
+            subscription.close()
+            executor.shutdownNow()
+        }
     }
 
     private fun initialize(

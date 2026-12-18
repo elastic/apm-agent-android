@@ -23,6 +23,7 @@ import android.graphics.Rect
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.view.Choreographer
 import android.view.PixelCopy
 import android.view.View
 import android.view.Window
@@ -33,6 +34,7 @@ import co.elastic.otel.android.replay.ReplayConfiguration
 import co.elastic.otel.android.replay.internal.masking.BitmapMasker
 import co.elastic.otel.android.replay.internal.masking.ViewMaskCollector
 import java.io.Closeable
+import java.util.Arrays
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -46,6 +48,7 @@ internal data class CapturedFrame(
     val sourceWidth: Int,
     val sourceHeight: Int,
     val screenName: String?,
+    val captureGeneration: Long = 0L,
 )
 
 /**
@@ -59,14 +62,26 @@ internal class FrameCapturer(
     private val screenNameProvider: () -> String?,
     private val onFrameCaptured: (CapturedFrame) -> Unit,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val recordingGenerationProvider: () -> Long = { 0L },
 ) : Closeable {
 
     private val logger = Elog.getLogger()
     private val running = AtomicBoolean(false)
     private val paused = AtomicBoolean(false)
     private val dirty = AtomicBoolean(true)
-    private val captureInFlight = AtomicBoolean(false)
-    private val lastFrameHash = AtomicLong(Long.MIN_VALUE)
+    private val captureGeneration = AtomicLong(0L)
+    private val nextCaptureId = AtomicLong(0L)
+    private val inFlightCaptureId = AtomicLong(0L)
+
+    private val dedupLock = Any()
+    private var lastFrameHash: Long = Long.MIN_VALUE
+    private var lastFrameWidth: Int = 0
+    private var lastFrameHeight: Int = 0
+    private var lastFramePixels: IntArray? = null
+    private var scratchPixels: IntArray? = null
+
+    private var pendingFrameCallback: Choreographer.FrameCallback? = null
+
     @Volatile
     private var config: ReplayConfiguration = ReplayConfiguration.disabled()
 
@@ -90,8 +105,8 @@ internal class FrameCapturer(
         }
         if (running.compareAndSet(false, true)) {
             paused.set(false)
-            dirty.set(true)
-            lastFrameHash.set(Long.MIN_VALUE)
+            captureGeneration.incrementAndGet()
+            resetDedupState()
             scheduleNextTick(immediate = true)
         }
     }
@@ -107,12 +122,22 @@ internal class FrameCapturer(
 
     fun resetDedupState() {
         dirty.set(true)
-        lastFrameHash.set(Long.MIN_VALUE)
+        synchronized(dedupLock) {
+            lastFrameHash = Long.MIN_VALUE
+            lastFrameWidth = 0
+            lastFrameHeight = 0
+            lastFramePixels = null
+            scratchPixels = null
+        }
     }
 
     fun pause() {
         paused.set(true)
+        captureGeneration.incrementAndGet()
+        inFlightCaptureId.set(0L)
         mainHandler.removeCallbacks(captureRunnable)
+        cancelPendingFrameCallback()
+        resetDedupState()
     }
 
     fun resume() {
@@ -120,7 +145,8 @@ internal class FrameCapturer(
             return
         }
         if (paused.compareAndSet(true, false)) {
-            dirty.set(true)
+            captureGeneration.incrementAndGet()
+            resetDedupState()
             scheduleNextTick(immediate = true)
         }
     }
@@ -128,7 +154,29 @@ internal class FrameCapturer(
     override fun close() {
         running.set(false)
         paused.set(true)
+        captureGeneration.incrementAndGet()
+        inFlightCaptureId.set(0L)
         mainHandler.removeCallbacks(captureRunnable)
+        cancelPendingFrameCallback()
+        resetDedupState()
+    }
+
+    private fun cancelPendingFrameCallback() {
+        val cancelAction = Runnable {
+            pendingFrameCallback?.let { callback ->
+                try {
+                    Choreographer.getInstance().removeFrameCallback(callback)
+                } catch (_: Throwable) {
+                    // Best-effort cleanup if called without a Looper.
+                }
+                pendingFrameCallback = null
+            }
+        }
+        if (Looper.myLooper() == mainHandler.looper) {
+            cancelAction.run()
+        } else {
+            mainHandler.post(cancelAction)
+        }
     }
 
     private fun scheduleNextTick(immediate: Boolean = false) {
@@ -140,96 +188,195 @@ internal class FrameCapturer(
         mainHandler.postDelayed(captureRunnable, delayMs)
     }
 
+    private fun isCaptureValid(generation: Long): Boolean {
+        return running.get() && !paused.get() && captureGeneration.get() == generation
+    }
+
     private fun captureOnceOnMainThread() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
             return
         }
-        if (!captureInFlight.compareAndSet(false, true)) {
+        val captureId = nextCaptureId.incrementAndGet()
+        if (!inFlightCaptureId.compareAndSet(0L, captureId)) {
             return
         }
+        val generation = captureGeneration.get()
+        val recordingGeneration = recordingGenerationProvider()
         val target = rootWindowProvider()
         if (target == null) {
-            captureInFlight.set(false)
+            inFlightCaptureId.compareAndSet(captureId, 0L)
             return
         }
         val (rootView, window) = target
         val sourceWidth = rootView.width
         val sourceHeight = rootView.height
         if (sourceWidth <= 0 || sourceHeight <= 0 || !rootView.isAttachedToWindow) {
-            captureInFlight.set(false)
+            inFlightCaptureId.compareAndSet(captureId, 0L)
             return
         }
 
-        val scaledWidth = alignEven((sourceWidth * config.scale).toInt().coerceAtLeast(16))
-        val scaledHeight = alignEven((sourceHeight * config.scale).toInt().coerceAtLeast(16))
-        val timestampMs = clockMs()
-        val screenName = screenNameProvider()
+        val activeConfig = config
+        val scaledWidth = alignEven((sourceWidth * activeConfig.scale).toInt().coerceAtLeast(16))
+        val scaledHeight = alignEven((sourceHeight * activeConfig.scale).toInt().coerceAtLeast(16))
 
         if (isWindowSecure(window)) {
-            workerHandler.post {
-                try {
-                    val secureBitmap = BitmapMasker.createSecurePlaceholder(scaledWidth, scaledHeight)
-                    deliverIfChanged(secureBitmap, timestampMs, sourceWidth, sourceHeight, screenName)
-                } finally {
-                    captureInFlight.set(false)
+            val timestampMs = clockMs()
+            val screenName = screenNameProvider()
+            if (!workerHandler.post {
+                    try {
+                        if (!isCaptureValid(generation)) {
+                            return@post
+                        }
+                        val secureBitmap = BitmapMasker.createSecurePlaceholder(scaledWidth, scaledHeight)
+                        deliverIfChanged(
+                            bitmap = secureBitmap,
+                            timestampMs = timestampMs,
+                            sourceWidth = sourceWidth,
+                            sourceHeight = sourceHeight,
+                            screenName = screenName,
+                            captureGeneration = recordingGeneration,
+                        )
+                    } finally {
+                        inFlightCaptureId.compareAndSet(captureId, 0L)
+                    }
                 }
+            ) {
+                inFlightCaptureId.compareAndSet(captureId, 0L)
             }
             return
         }
 
-        val maskRects = ViewMaskCollector.collect(rootView, config)
-        requestPixelCopy(
-            window = window,
-            scaledWidth = scaledWidth,
-            scaledHeight = scaledHeight,
-            sourceWidth = sourceWidth,
-            sourceHeight = sourceHeight,
-            maskRects = maskRects,
-            timestampMs = timestampMs,
-            screenName = screenName,
-        )
+        // Wait one vsync frame before PixelCopy and verify mask geometry is identical before
+        // render sync, at copy request, and after copy completion so scrolling/layout changes
+        // cannot leak sensitive pixels outside stale mask rectangles.
+        val masksBefore = ViewMaskCollector.collect(rootView, activeConfig)
+        val frameCallback = Choreographer.FrameCallback {
+            pendingFrameCallback = null
+            if (!mainHandler.post {
+                    executeSynchronizedPixelCopy(
+                        rootView = rootView,
+                        window = window,
+                        activeConfig = activeConfig,
+                        masksBefore = masksBefore,
+                        scaledWidth = scaledWidth,
+                        scaledHeight = scaledHeight,
+                        sourceWidth = sourceWidth,
+                        sourceHeight = sourceHeight,
+                        captureId = captureId,
+                        generation = generation,
+                        recordingGeneration = recordingGeneration,
+                    )
+                }
+            ) {
+                inFlightCaptureId.compareAndSet(captureId, 0L)
+            }
+        }
+        pendingFrameCallback = frameCallback
+        try {
+            Choreographer.getInstance().postFrameCallback(frameCallback)
+        } catch (t: Throwable) {
+            pendingFrameCallback = null
+            inFlightCaptureId.compareAndSet(captureId, 0L)
+            logger.debug("Failed to schedule frame-synced capture", t)
+        }
     }
 
     @RequiresApi(Build.VERSION_CODES.N)
-    private fun requestPixelCopy(
+    private fun executeSynchronizedPixelCopy(
+        rootView: View,
         window: Window,
+        activeConfig: ReplayConfiguration,
+        masksBefore: List<Rect>,
         scaledWidth: Int,
         scaledHeight: Int,
         sourceWidth: Int,
         sourceHeight: Int,
-        maskRects: List<Rect>,
-        timestampMs: Long,
-        screenName: String?,
+        captureId: Long,
+        generation: Long,
+        recordingGeneration: Long,
     ) {
+        if (!isCaptureValid(generation) ||
+            !rootView.isAttachedToWindow ||
+            rootView.width != sourceWidth ||
+            rootView.height != sourceHeight ||
+            isWindowSecure(window)
+        ) {
+            inFlightCaptureId.compareAndSet(captureId, 0L)
+            return
+        }
+
+        val masksAtCopy = ViewMaskCollector.collect(rootView, activeConfig)
+        if (!areMaskSnapshotsConsistent(masksBefore, masksAtCopy)) {
+            dirty.set(true)
+            inFlightCaptureId.compareAndSet(captureId, 0L)
+            return
+        }
+
         val bitmap = try {
             Bitmap.createBitmap(scaledWidth, scaledHeight, Bitmap.Config.ARGB_8888)
         } catch (t: Throwable) {
             logger.debug("Failed to allocate replay capture bitmap", t)
-            captureInFlight.set(false)
+            inFlightCaptureId.compareAndSet(captureId, 0L)
             return
         }
+
+        val timestampMs = clockMs()
+        val screenName = screenNameProvider()
 
         try {
             PixelCopy.request(
                 window,
                 bitmap,
                 { result ->
-                    try {
-                        if (result == PixelCopy.SUCCESS) {
-                            BitmapMasker.applyMasks(bitmap, maskRects, sourceWidth, sourceHeight)
-                            deliverIfChanged(bitmap, timestampMs, sourceWidth, sourceHeight, screenName)
-                        } else {
-                            bitmap.recycle()
+                    if (result != PixelCopy.SUCCESS ||
+                        !isCaptureValid(generation) ||
+                        !rootView.isAttachedToWindow ||
+                        rootView.width != sourceWidth ||
+                        rootView.height != sourceHeight ||
+                        isWindowSecure(window)
+                    ) {
+                        bitmap.recycle()
+                        inFlightCaptureId.compareAndSet(captureId, 0L)
+                        return@request
+                    }
+
+                    val masksAfter = ViewMaskCollector.collect(rootView, activeConfig)
+                    if (!areMaskSnapshotsConsistent(masksAtCopy, masksAfter)) {
+                        bitmap.recycle()
+                        dirty.set(true)
+                        inFlightCaptureId.compareAndSet(captureId, 0L)
+                        return@request
+                    }
+
+                    if (!workerHandler.post {
+                            try {
+                                if (!isCaptureValid(generation)) {
+                                    bitmap.recycle()
+                                    return@post
+                                }
+                                BitmapMasker.applyMasks(bitmap, masksAfter, sourceWidth, sourceHeight)
+                                deliverIfChanged(
+                                    bitmap = bitmap,
+                                    timestampMs = timestampMs,
+                                    sourceWidth = sourceWidth,
+                                    sourceHeight = sourceHeight,
+                                    screenName = screenName,
+                                    captureGeneration = recordingGeneration,
+                                )
+                            } finally {
+                                inFlightCaptureId.compareAndSet(captureId, 0L)
+                            }
                         }
-                    } finally {
-                        captureInFlight.set(false)
+                    ) {
+                        bitmap.recycle()
+                        inFlightCaptureId.compareAndSet(captureId, 0L)
                     }
                 },
-                workerHandler,
+                mainHandler,
             )
         } catch (t: Throwable) {
             bitmap.recycle()
-            captureInFlight.set(false)
+            inFlightCaptureId.compareAndSet(captureId, 0L)
             logger.debug("PixelCopy capture failed", t)
         }
     }
@@ -240,10 +387,39 @@ internal class FrameCapturer(
         sourceWidth: Int,
         sourceHeight: Int,
         screenName: String?,
+        captureGeneration: Long = 0L,
     ): Boolean {
+        val width = bitmap.width
+        val height = bitmap.height
+        val pixelCount = width * height
+        if (width <= 0 || height <= 0 || pixelCount <= 0) {
+            bitmap.recycle()
+            return false
+        }
+
         val hash = computeFastBitmapHash(bitmap)
-        val previous = lastFrameHash.getAndSet(hash)
-        if (hash == previous) {
+        val isDuplicate = synchronized(dedupLock) {
+            val currentBuffer = scratchPixels?.takeIf { it.size == pixelCount } ?: IntArray(pixelCount)
+            bitmap.getPixels(currentBuffer, 0, width, 0, 0, width, height)
+            val matchesPrevious = hash == lastFrameHash &&
+                width == lastFrameWidth &&
+                height == lastFrameHeight &&
+                lastFramePixels != null &&
+                Arrays.equals(currentBuffer, lastFramePixels)
+            if (matchesPrevious) {
+                scratchPixels = currentBuffer
+                true
+            } else {
+                val previousBuffer = lastFramePixels
+                lastFramePixels = currentBuffer
+                scratchPixels = previousBuffer
+                lastFrameHash = hash
+                lastFrameWidth = width
+                lastFrameHeight = height
+                false
+            }
+        }
+        if (isDuplicate) {
             bitmap.recycle()
             return false
         }
@@ -254,12 +430,17 @@ internal class FrameCapturer(
                 sourceWidth = sourceWidth,
                 sourceHeight = sourceHeight,
                 screenName = screenName,
+                captureGeneration = captureGeneration,
             ),
         )
         return true
     }
 
     companion object {
+        internal fun areMaskSnapshotsConsistent(before: List<Rect>, after: List<Rect>): Boolean {
+            return before == after
+        }
+
         internal fun isWindowSecure(window: Window): Boolean {
             val flags = window.attributes?.flags ?: 0
             return (flags and WindowManager.LayoutParams.FLAG_SECURE) != 0
@@ -271,8 +452,8 @@ internal class FrameCapturer(
         }
 
         /**
-         * Fast sampled FNV-1a hash over a 16x16 grid of pixels to detect unchanged frames
-         * without allocating a full pixel array.
+         * Fast sampled FNV-1a hash over a 16x16 grid of pixels used as a pre-check before
+         * full-frame pixel equality verification.
          */
         internal fun computeFastBitmapHash(bitmap: Bitmap): Long {
             val width = bitmap.width

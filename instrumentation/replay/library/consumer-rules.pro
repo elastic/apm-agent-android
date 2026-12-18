@@ -2,10 +2,24 @@
 -dontwarn androidx.compose.ui.**
 -dontwarn androidx.fragment.app.**
 -keepnames class androidx.compose.ui.platform.AndroidComposeView
+-keepclassmembers class androidx.compose.ui.platform.AndroidComposeView {
+    *** getRoot(...);
+}
 -keepclassmembers class androidx.compose.ui.node.LayoutNode {
     *** getChildren*(...);
+    *** getZSortedChildren(...);
     *** getOuterCoordinator*(...);
+    *** getCoordinates(...);
     *** getCollapsedSemantics*(...);
+    *** getSemanticsConfiguration(...);
+    *** getModifierInfo(...);
+    *** isTransparent(...);
+}
+-keepclassmembers class androidx.compose.ui.layout.ModifierInfo {
+    *** getModifier(...);
+}
+-keepclassmembers class androidx.compose.runtime.collection.MutableVector {
+    *** asMutableList(...);
 }
 -keepclasseswithmembernames class * {
     androidx.compose.ui.graphics.painter.Painter painter;

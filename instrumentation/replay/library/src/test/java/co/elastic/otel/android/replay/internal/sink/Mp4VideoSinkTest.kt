@@ -21,6 +21,8 @@ package co.elastic.otel.android.replay.internal.sink
 import android.graphics.Bitmap
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
+import android.os.Handler
+import android.os.Looper
 import android.util.Base64
 import co.elastic.otel.android.replay.ReplayConfiguration
 import co.elastic.otel.android.replay.internal.capture.CapturedFrame
@@ -30,12 +32,15 @@ import io.opentelemetry.sdk.logs.SdkLoggerProvider
 import io.opentelemetry.sdk.logs.export.SimpleLogRecordProcessor
 import io.opentelemetry.sdk.testing.exporter.InMemoryLogRecordExporter
 import java.io.File
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import org.assertj.core.api.Assertions.assertThat
 import org.json.JSONObject
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 
 @RunWith(RobolectricTestRunner::class)
 class Mp4VideoSinkTest {
@@ -49,8 +54,10 @@ class Mp4VideoSinkTest {
             private set
         var closed: Boolean = false
             private set
+        val recordedPtsUs = mutableListOf<Long>()
 
         override fun encodeFrame(bitmap: Bitmap, presentationTimeUs: Long) {
+            recordedPtsUs.add(presentationTimeUs)
             frameCount++
         }
 
@@ -231,5 +238,75 @@ class Mp4VideoSinkTest {
             .isEqualTo(CleanRoomH264Encoder.DEFAULT_QP_P_MIN)
         assertThat(api34Format.getInteger(CleanRoomH264Encoder.KEY_VIDEO_QP_P_MAX))
             .isEqualTo(CleanRoomH264Encoder.DEFAULT_QP_P_MAX)
+    }
+
+    @Test
+    fun `PresentationTimeMapper preserves capture-relative timestamps monotonically`() {
+        val mapper = CleanRoomH264Encoder.PresentationTimeMapper()
+        mapper.enqueue(0L)
+        mapper.enqueue(2_500_000L)
+        mapper.enqueue(2_500_000L) // duplicate input pts must still be monotonic
+
+        // Surface fallback timestamps (e.g. delayed wall-clock post times) are ignored in favor of capture PTS.
+        assertThat(mapper.nextOutputPtsUs(fallbackPtsUs = 9_999_000L)).isEqualTo(0L)
+        assertThat(mapper.nextOutputPtsUs(fallbackPtsUs = 9_999_500L)).isEqualTo(2_500_000L)
+        assertThat(mapper.nextOutputPtsUs(fallbackPtsUs = 9_999_900L)).isEqualTo(2_500_001L)
+    }
+
+    @Test
+    fun `finalizes static-screen segment on schedule and repeats last frame`() {
+        val exporter = InMemoryLogRecordExporter.create()
+        val otel = OpenTelemetrySdk.builder()
+            .setLoggerProvider(
+                SdkLoggerProvider.builder()
+                    .addLogRecordProcessor(SimpleLogRecordProcessor.create(exporter))
+                    .build(),
+            )
+            .build()
+        val emitter = ReplayLogEmitter.create(otel, maxChunkBytes = 262_144)
+        val nowMs = AtomicLong(1_000L)
+        val encoders = mutableListOf<FakeVideoSegmentEncoder>()
+        val cacheDir = File(RuntimeEnvironment.getApplication().cacheDir, "mp4-static-timer-test")
+
+        val sink = Mp4VideoSink(
+            cacheDir = cacheDir,
+            emitter = emitter,
+            config = ReplayConfiguration(
+                enabled = true,
+                segmentDurationMs = 5_000L,
+            ),
+            encoderFactory = { file, w, h, _, _ ->
+                FakeVideoSegmentEncoder(file, w, h).also { encoders.add(it) }
+            },
+            apiLevelProvider = { 33 },
+            scheduler = Handler(Looper.getMainLooper()),
+            clockMs = { nowMs.get() },
+        )
+
+        sink.startSegment(sessionId = "sess-static", segmentId = "seg-static-1")
+        sink.onFrame(
+            CapturedFrame(
+                bitmap = Bitmap.createBitmap(180, 320, Bitmap.Config.ARGB_8888),
+                timestampMs = 1_000L,
+                sourceWidth = 360,
+                sourceHeight = 640,
+                screenName = "StaticScreen",
+            ),
+        )
+        assertThat(exporter.finishedLogRecordItems).isEmpty()
+
+        // No further frames arrive, but 5s elapses -> timer finalizes segment and repeats last frame.
+        nowMs.set(6_000L)
+        shadowOf(Looper.getMainLooper()).idleFor(5, TimeUnit.SECONDS)
+
+        assertThat(exporter.finishedLogRecordItems).hasSize(1)
+        val payload = JSONObject(exporter.finishedLogRecordItems.first().bodyValue!!.asString())
+            .getJSONObject("data")
+            .getJSONObject("payload")
+        assertThat(payload.getLong("startTimestamp")).isEqualTo(1_000L)
+        assertThat(payload.getLong("endTimestamp")).isEqualTo(6_000L)
+        assertThat(payload.getInt("frameCount")).isEqualTo(2)
+        assertThat(encoders.single().recordedPtsUs).containsExactly(0L, 5_000_000L)
+        sink.close()
     }
 }

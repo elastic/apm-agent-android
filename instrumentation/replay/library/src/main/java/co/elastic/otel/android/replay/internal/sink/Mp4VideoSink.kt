@@ -18,7 +18,9 @@
  */
 package co.elastic.otel.android.replay.internal.sink
 
+import android.graphics.Bitmap
 import android.os.Build
+import android.os.Handler
 import android.util.Base64
 import co.elastic.otel.android.common.internal.logging.Elog
 import co.elastic.otel.android.replay.ReplayConfiguration
@@ -42,6 +44,8 @@ internal class Mp4VideoSink(
     private val config: ReplayConfiguration,
     private val encoderFactory: EncoderFactory = DefaultEncoderFactory,
     private val apiLevelProvider: () -> Int = { Build.VERSION.SDK_INT },
+    private val scheduler: Handler? = null,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) : ReplaySink {
 
     internal fun interface EncoderFactory {
@@ -65,7 +69,10 @@ internal class Mp4VideoSink(
     private var videoStartMs: Long = 0L
     private var lastFrameMs: Long = 0L
     private var lastScreenName: String? = null
+    private var lastFrameBitmap: Bitmap? = null
     private var warnedApiFloor: Boolean = false
+
+    private val rotationRunnable = Runnable { onSegmentTimerFired() }
 
     override fun startSegment(sessionId: String?, segmentId: String) {
         flush()
@@ -99,6 +106,7 @@ internal class Mp4VideoSink(
             encoder.encodeFrame(frame.bitmap, ptsUs)
             lastFrameMs = frame.timestampMs
             lastScreenName = frame.screenName
+            retainLastFrameBitmap(frame.bitmap)
 
             if (frame.timestampMs - videoStartMs >= config.segmentDurationMs) {
                 finalizeActiveVideo()
@@ -123,6 +131,48 @@ internal class Mp4VideoSink(
         finalizeActiveVideo()
     }
 
+    private fun onSegmentTimerFired() {
+        val encoder = activeEncoder ?: return
+        if (segmentId.isEmpty()) {
+            discardActiveVideo()
+            return
+        }
+        try {
+            val endMs = maxOf(clockMs(), videoStartMs + config.segmentDurationMs)
+            val retained = lastFrameBitmap
+            if (retained != null && !retained.isRecycled && endMs > lastFrameMs) {
+                val ptsUs = ((endMs - videoStartMs).coerceAtLeast(0L)) * 1000L
+                encoder.encodeFrame(retained, ptsUs)
+                lastFrameMs = endMs
+            }
+            finalizeActiveVideo()
+        } catch (t: Throwable) {
+            logger.debug("Failed to finalize static MP4 replay segment", t)
+            discardActiveVideo()
+        }
+    }
+
+    private fun retainLastFrameBitmap(source: Bitmap) {
+        if (scheduler == null) {
+            return
+        }
+        releaseLastFrameBitmap()
+        lastFrameBitmap = try {
+            source.copy(source.config ?: Bitmap.Config.ARGB_8888, false)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun releaseLastFrameBitmap() {
+        lastFrameBitmap?.let { bmp ->
+            if (!bmp.isRecycled) {
+                bmp.recycle()
+            }
+        }
+        lastFrameBitmap = null
+    }
+
     private fun openEncoder(width: Int, height: Int, startTimestampMs: Long): VideoSegmentEncoder? {
         val dir = File(cacheDir, REPLAY_CACHE_SUBDIR)
         if (!dir.exists()) {
@@ -140,6 +190,8 @@ internal class Mp4VideoSink(
             activeEncoder = encoder
             videoStartMs = startTimestampMs
             lastFrameMs = startTimestampMs
+            scheduler?.removeCallbacks(rotationRunnable)
+            scheduler?.postDelayed(rotationRunnable, config.segmentDurationMs)
             encoder
         } catch (t: Throwable) {
             outputFile.delete()
@@ -149,6 +201,8 @@ internal class Mp4VideoSink(
     }
 
     private fun finalizeActiveVideo() {
+        scheduler?.removeCallbacks(rotationRunnable)
+        releaseLastFrameBitmap()
         val encoder = activeEncoder ?: return
         activeEncoder = null
         val outputFile = encoder.outputFile
@@ -192,6 +246,8 @@ internal class Mp4VideoSink(
     }
 
     private fun discardActiveVideo() {
+        scheduler?.removeCallbacks(rotationRunnable)
+        releaseLastFrameBitmap()
         val encoder = activeEncoder ?: return
         activeEncoder = null
         try {

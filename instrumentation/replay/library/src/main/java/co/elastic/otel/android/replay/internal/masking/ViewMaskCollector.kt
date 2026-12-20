@@ -144,7 +144,8 @@ internal object ViewMaskCollector {
                 initialTag = tagOverride,
                 out = out,
             )
-            return
+            // Continue traversing ViewGroup children so native views hosted via Compose AndroidView
+            // (WebView, EditText/password, ImageView, tagged views) are also masked.
         }
 
         // Password fields stay masked even inside an UNMASK subtree or if explicitly tagged UNMASK.
@@ -167,6 +168,10 @@ internal object ViewMaskCollector {
 
         if (clippedSelfRect != null && tagOverride != TagOverride.UNMASK && tagOverride != TagOverride.MASK) {
             when {
+                view is TextView && config.maskAllImages && hasCompoundDrawable(view) -> {
+                    out.add(clippedSelfRect)
+                    return
+                }
                 view is EditText -> {
                     if (config.maskAllInputs || config.maskAllText) {
                         out.add(clippedSelfRect)
@@ -174,15 +179,9 @@ internal object ViewMaskCollector {
                     }
                 }
                 view is TextView -> {
-                    if (config.maskAllText) {
-                        if (!view.text.isNullOrEmpty()) {
-                            collectTextViewRects(view, viewMatrix, clippedSelfRect, out)
-                            return
-                        }
-                        if (!view.hint.isNullOrEmpty()) {
-                            out.add(clippedSelfRect)
-                            return
-                        }
+                    if (config.maskAllText && (!view.text.isNullOrEmpty() || !view.hint.isNullOrEmpty())) {
+                        out.add(clippedSelfRect)
+                        return
                     }
                 }
                 view is ImageView -> {
@@ -228,37 +227,9 @@ internal object ViewMaskCollector {
         }
     }
 
-    private fun collectTextViewRects(
-        textView: TextView,
-        viewMatrix: Matrix,
-        clippedViewRect: Rect,
-        out: MutableList<Rect>,
-    ) {
-        val layout = textView.layout
-        if (layout == null || layout.lineCount == 0) {
-            out.add(clippedViewRect)
-            return
-        }
-        val offsetX = (textView.totalPaddingLeft - textView.scrollX).toFloat()
-        val offsetY = (textView.totalPaddingTop - textView.scrollY).toFloat()
-        var addedAny = false
-        for (line in 0 until layout.lineCount) {
-            val lineLeft = offsetX + layout.getLineLeft(line)
-            val lineRight = offsetX + layout.getLineRight(line)
-            val lineTop = offsetY + layout.getLineTop(line).toFloat()
-            val lineBottom = offsetY + layout.getLineBottom(line).toFloat()
-            if (lineRight <= lineLeft || lineBottom <= lineTop) {
-                continue
-            }
-            val lineRect = mapRectOutward(viewMatrix, lineLeft, lineTop, lineRight, lineBottom)
-            if (lineRect.intersect(clippedViewRect) && !lineRect.isEmpty) {
-                out.add(lineRect)
-                addedAny = true
-            }
-        }
-        if (!addedAny) {
-            out.add(clippedViewRect)
-        }
+    private fun hasCompoundDrawable(textView: TextView): Boolean {
+        return textView.compoundDrawables.any { it != null } ||
+            textView.compoundDrawablesRelative.any { it != null }
     }
 
     private fun mapRectOutward(

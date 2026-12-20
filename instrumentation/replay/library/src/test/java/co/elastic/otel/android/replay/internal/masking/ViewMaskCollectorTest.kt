@@ -691,6 +691,58 @@ class ViewMaskCollectorTest {
         assertThat(rects).containsExactly(Rect(20, 30, 220, 80))
     }
 
+    @Test
+    fun `maskAllImages masks TextView and EditText compound drawables even when text and inputs are unmasked`() {
+        val context = RuntimeEnvironment.getApplication()
+        val root = FrameLayout(context)
+        val drawable = ColorDrawable(Color.GREEN).apply { setBounds(0, 0, 24, 24) }
+
+        val textWithDrawable = TextView(context).apply {
+            text = "Avatar label"
+            setCompoundDrawables(drawable, null, null, null)
+        }
+        val editWithRelativeDrawable = EditText(context).apply {
+            setText("Search")
+            setCompoundDrawablesRelative(null, null, drawable, null)
+        }
+        val plainText = TextView(context).apply { text = "No image" }
+
+        root.addView(textWithDrawable)
+        root.addView(editWithRelativeDrawable)
+        root.addView(plainText)
+
+        layoutView(root, 0, 0, 400, 400)
+        layoutView(textWithDrawable, 10, 10, 210, 60)
+        layoutView(editWithRelativeDrawable, 10, 80, 260, 140)
+        layoutView(plainText, 10, 160, 210, 210)
+
+        val rects = ViewMaskCollector.collect(
+            root,
+            ReplayConfiguration(enabled = true, maskAllText = false, maskAllImages = true, maskAllInputs = false),
+        )
+        assertThat(rects).containsExactlyInAnyOrder(
+            Rect(10, 10, 210, 60),
+            Rect(10, 80, 260, 140),
+        )
+    }
+
+    @Test
+    fun `TextView masks full clipped bounds including text shadows`() {
+        val context = RuntimeEnvironment.getApplication()
+        val root = FrameLayout(context)
+        val shadowed = TextView(context).apply {
+            text = "Secret"
+            setShadowLayer(8f, 12f, 6f, Color.BLACK)
+        }
+        root.addView(shadowed)
+
+        layoutView(root, 0, 0, 400, 200)
+        layoutView(shadowed, 10, 20, 300, 100)
+
+        val rects = ViewMaskCollector.collect(root, ReplayConfiguration(enabled = true, maskAllText = true))
+        assertThat(rects).containsExactly(Rect(10, 20, 300, 100))
+    }
+
     private fun layoutView(view: View, left: Int, top: Int, right: Int, bottom: Int) {
         view.measure(
             View.MeasureSpec.makeMeasureSpec(right - left, View.MeasureSpec.EXACTLY),

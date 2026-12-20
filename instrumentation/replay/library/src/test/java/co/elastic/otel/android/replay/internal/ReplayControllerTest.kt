@@ -387,4 +387,77 @@ class ReplayControllerTest {
         delivered.forEach { it.bitmap.recycle() }
         capturer.close()
     }
+
+    @Test
+    fun `privacy config update flushes sink at boundary and preserves rotated unsampled session`() {
+        val otel = OpenTelemetrySdk.builder()
+            .setLoggerProvider(SdkLoggerProvider.builder().build())
+            .build()
+        val flushes = mutableListOf<String>()
+        val startedSessions = mutableListOf<String?>()
+        val fakeSink = object : ReplaySink {
+            override val format: String = ReplayLogEmitter.FORMAT_MP4_H264
+            override fun startSegment(sessionId: String?, segmentId: String) {
+                startedSessions.add(sessionId)
+            }
+            override fun onFrame(frame: CapturedFrame) {
+                frame.bitmap.recycle()
+            }
+            override fun onTouch(
+                touch: co.elastic.otel.android.replay.internal.window.TouchPoint,
+                screenName: String?,
+                scale: Float,
+            ) = Unit
+            override fun flush() {
+                flushes.add("flush")
+            }
+            override fun close() = Unit
+        }
+
+        // Session A is sampled at 0.5; session B is unsampled at 0.5.
+        val sampledSession = "00000000000000000000000000000001"
+        val unsampledSession = "000000000000000000000000ffffffff"
+        var observerSession = sampledSession
+        var rotateOnRead = false
+        lateinit var controller: ReplayController
+        val observer = object : SessionObserver {
+            override fun getCurrentSessionId(): String {
+                val snapshot = observerSession
+                if (rotateOnRead) {
+                    rotateOnRead = false
+                    observerSession = unsampledSession
+                    controller.onSessionRotated(unsampledSession)
+                }
+                return snapshot
+            }
+            override fun addSessionRotationListener(
+                listener: SessionObserver.SessionRotationListener,
+            ): Closeable = Closeable {}
+        }
+
+        controller = ReplayController(
+            application = RuntimeEnvironment.getApplication(),
+            openTelemetry = otel,
+            sessionObserver = observer,
+            apiLevelProvider = { 33 },
+            sinkFactory = { _, _ -> fakeSink },
+        )
+
+        controller.updateConfiguration(ReplayConfiguration(enabled = true, sampleRate = 0.5, maskAllText = false))
+        controller.flush()
+        val flushesBeforePrivacyChange = flushes.size
+
+        // Tightening masking config without changing sink params must flush the sink at the privacy boundary.
+        controller.updateConfiguration(ReplayConfiguration(enabled = true, sampleRate = 0.5, maskAllText = true))
+        controller.flush()
+        assertThat(flushes.size).isGreaterThan(flushesBeforePrivacyChange + 1)
+
+        // Simulate rotation from sampled A -> unsampled B right after observedSessionId snapshot.
+        rotateOnRead = true
+        controller.updateConfiguration(ReplayConfiguration(enabled = true, sampleRate = 0.5, maskAllImages = false))
+        controller.flush()
+        assertThat(controller.isRecording()).isFalse()
+        assertThat(startedSessions).containsExactly(sampledSession)
+        controller.close()
+    }
 }

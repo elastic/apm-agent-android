@@ -124,14 +124,20 @@ internal class ReplayController(
                 startLocked(newConfig, observedSessionId)
                 startedNow = true
             } else {
+                val maskingChanged = previousConfig.maskAllText != newConfig.maskAllText ||
+                    previousConfig.maskAllImages != newConfig.maskAllImages ||
+                    previousConfig.maskAllInputs != newConfig.maskAllInputs
                 if (previousConfig != newConfig) {
                     recordingGeneration++
                 }
                 frameCapturer?.updateConfiguration(newConfig)
-                val sessionId = observedSessionId ?: currentSessionId
+                val sessionId = currentSessionId ?: observedSessionId
                 val shouldSampleNow = ReplaySampler.shouldSample(sessionId, newConfig.sampleRate)
                 if (shouldSampleNow != sessionSampled) {
                     beginSessionSegmentLocked(sessionId, force = true)
+                } else if (maskingChanged) {
+                    val activeSink = sink
+                    postToWorkerLocked { activeSink?.flush() }
                 }
             }
         }
@@ -163,8 +169,15 @@ internal class ReplayController(
     }
 
     internal fun notifyMaskTagChanged() {
-        val capturer = synchronized(lock) { frameCapturer }
-        capturer?.resetDedupState()
+        synchronized(lock) {
+            if (!active) {
+                return
+            }
+            recordingGeneration++
+            frameCapturer?.resetDedupState()
+            val activeSink = sink
+            postToWorkerLocked { activeSink?.flush() }
+        }
     }
 
     fun resume() {

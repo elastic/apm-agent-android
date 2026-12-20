@@ -21,6 +21,13 @@ package co.elastic.otel.android.replay.internal.masking
 import android.graphics.Matrix
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.DrawableContainer
+import android.graphics.drawable.DrawableWrapper
+import android.graphics.drawable.LayerDrawable
+import android.graphics.drawable.NinePatchDrawable
+import android.graphics.drawable.PictureDrawable
 import android.text.InputType
 import android.view.SurfaceView
 import android.view.TextureView
@@ -168,6 +175,13 @@ internal object ViewMaskCollector {
 
         if (clippedSelfRect != null && tagOverride != TagOverride.UNMASK && tagOverride != TagOverride.MASK) {
             when {
+                config.maskAllImages &&
+                    (isImageBearingDrawable(view.background) || isImageBearingDrawable(view.foreground)) -> {
+                    out.add(clippedSelfRect)
+                    if (!allowsUnclippedChildren) {
+                        return
+                    }
+                }
                 view is TextView && config.maskAllImages && hasCompoundDrawable(view) -> {
                     out.add(clippedSelfRect)
                     return
@@ -233,6 +247,40 @@ internal object ViewMaskCollector {
         return textView.compoundDrawables.any { it != null } ||
             textView.compoundDrawablesRelative.any { it != null }
     }
+
+    private fun isImageBearingDrawable(drawable: Drawable?, depth: Int = 0): Boolean {
+        if (drawable == null || depth > MAX_DRAWABLE_DEPTH) {
+            return false
+        }
+        if (drawable is BitmapDrawable ||
+            drawable is NinePatchDrawable ||
+            drawable is PictureDrawable ||
+            drawable.javaClass.name == ANIMATED_IMAGE_DRAWABLE_CLASS
+        ) {
+            return true
+        }
+        if (drawable is DrawableWrapper) {
+            return isImageBearingDrawable(drawable.drawable, depth + 1)
+        }
+        if (drawable is LayerDrawable) {
+            for (i in 0 until drawable.numberOfLayers) {
+                if (isImageBearingDrawable(drawable.getDrawable(i), depth + 1)) {
+                    return true
+                }
+            }
+            return false
+        }
+        if (drawable is DrawableContainer) {
+            val current = drawable.current
+            if (current !== drawable) {
+                return isImageBearingDrawable(current, depth + 1)
+            }
+        }
+        return false
+    }
+
+    private const val MAX_DRAWABLE_DEPTH = 6
+    private const val ANIMATED_IMAGE_DRAWABLE_CLASS = "android.graphics.drawable.AnimatedImageDrawable"
 
     private fun mapRectOutward(
         matrix: Matrix,

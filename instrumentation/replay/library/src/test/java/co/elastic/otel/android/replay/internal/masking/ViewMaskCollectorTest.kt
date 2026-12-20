@@ -21,7 +21,9 @@ package co.elastic.otel.android.replay.internal.masking
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
+import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.LayerDrawable
 import android.text.InputType
 import android.view.View
 import android.webkit.WebView
@@ -769,6 +771,45 @@ class ViewMaskCollectorTest {
             Rect(10, 10, 110, 110),
             Rect(10, 130, 110, 230),
         )
+    }
+
+    @Test
+    fun `maskAllImages masks BitmapDrawable backgrounds and foregrounds on any View while ignoring solid ColorDrawables and respecting UNMASK`() {
+        val context = RuntimeEnvironment.getApplication()
+        val root = FrameLayout(context)
+        val photo = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+        val photoDrawable = BitmapDrawable(context.resources, photo)
+
+        val bgContainer = FrameLayout(context).apply { background = photoDrawable }
+        val fgView = View(context).apply {
+            foreground = LayerDrawable(arrayOf(ColorDrawable(Color.TRANSPARENT), photoDrawable))
+        }
+        val unmaskedPhotoView = View(context).apply {
+            background = photoDrawable
+            ElasticSessionReplay.unmaskView(this)
+        }
+        val colorOnlyContainer = FrameLayout(context).apply { background = ColorDrawable(Color.WHITE) }
+
+        root.addView(bgContainer)
+        root.addView(fgView)
+        root.addView(unmaskedPhotoView)
+        root.addView(colorOnlyContainer)
+
+        layoutView(root, 0, 0, 400, 600)
+        layoutView(bgContainer, 10, 10, 210, 110)
+        layoutView(fgView, 10, 130, 210, 230)
+        layoutView(unmaskedPhotoView, 10, 250, 210, 350)
+        layoutView(colorOnlyContainer, 10, 370, 210, 470)
+
+        val rects = ViewMaskCollector.collect(
+            root,
+            ReplayConfiguration(enabled = true, maskAllText = false, maskAllImages = true, maskAllInputs = false),
+        )
+        assertThat(rects).containsExactlyInAnyOrder(
+            Rect(10, 10, 210, 110),
+            Rect(10, 130, 210, 230),
+        )
+        photo.recycle()
     }
 
     private fun layoutView(view: View, left: Int, top: Int, right: Int, bottom: Int) {

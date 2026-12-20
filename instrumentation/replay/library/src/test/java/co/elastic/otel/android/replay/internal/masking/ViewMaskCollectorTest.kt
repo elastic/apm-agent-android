@@ -632,6 +632,40 @@ class ViewMaskCollectorTest {
         secure.recycle()
     }
 
+    @Test
+    fun `ancestor UNMASK container does not unmask embedded WebView unless directly tagged`() {
+        val context = RuntimeEnvironment.getApplication()
+        val root = FrameLayout(context)
+        val unmaskedContainer = FrameLayout(context).apply {
+            ElasticSessionReplay.unmaskView(this)
+        }
+        val embeddedWebView = WebView(context)
+        val directlyUnmaskedWebView = WebView(context).apply {
+            ElasticSessionReplay.unmaskView(this)
+        }
+
+        unmaskedContainer.addView(embeddedWebView)
+        unmaskedContainer.addView(directlyUnmaskedWebView)
+        root.addView(unmaskedContainer)
+
+        layoutView(root, 0, 0, 400, 600)
+        layoutView(unmaskedContainer, 0, 0, 400, 600)
+        embeddedWebView.left = 10
+        embeddedWebView.top = 20
+        embeddedWebView.right = 390
+        embeddedWebView.bottom = 220
+        directlyUnmaskedWebView.left = 10
+        directlyUnmaskedWebView.top = 250
+        directlyUnmaskedWebView.right = 390
+        directlyUnmaskedWebView.bottom = 450
+
+        val rects = ViewMaskCollector.collect(
+            root,
+            ReplayConfiguration(enabled = true, maskAllText = false, maskAllImages = false, maskAllInputs = false),
+        )
+        assertThat(rects).containsExactly(Rect(10, 20, 390, 220))
+    }
+
     private fun layoutView(view: View, left: Int, top: Int, right: Int, bottom: Int) {
         view.measure(
             View.MeasureSpec.makeMeasureSpec(right - left, View.MeasureSpec.EXACTLY),

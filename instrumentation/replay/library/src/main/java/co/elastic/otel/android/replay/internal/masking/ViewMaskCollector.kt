@@ -116,11 +116,12 @@ internal object ViewMaskCollector {
             return
         }
 
-        val tagOverride = when (view.tag) {
+        val directTag = when (view.tag) {
             ElasticSessionReplay.MASK_VIEW_TAG -> TagOverride.MASK
             ElasticSessionReplay.UNMASK_VIEW_TAG -> TagOverride.UNMASK
-            else -> inheritedTag
+            else -> TagOverride.NONE
         }
+        val tagOverride = if (directTag != TagOverride.NONE) directTag else inheritedTag
 
         if (tagOverride == TagOverride.MASK) {
             if (clippedSelfRect != null) {
@@ -152,12 +153,19 @@ internal object ViewMaskCollector {
             return
         }
 
+        // Opaque surfaces require a direct UNMASK tag on the view itself so an ancestor UNMASK
+        // container never silently exposes embedded web or surface content.
+        if (clippedSelfRect != null && tagOverride != TagOverride.MASK &&
+            (view is WebView || view is SurfaceView || view is TextureView)
+        ) {
+            if (directTag != TagOverride.UNMASK) {
+                out.add(clippedSelfRect)
+                return
+            }
+        }
+
         if (clippedSelfRect != null && tagOverride != TagOverride.UNMASK && tagOverride != TagOverride.MASK) {
             when {
-                view is WebView || view is SurfaceView || view is TextureView -> {
-                    out.add(clippedSelfRect)
-                    return
-                }
                 view is EditText -> {
                     if (config.maskAllInputs || config.maskAllText) {
                         out.add(clippedSelfRect)

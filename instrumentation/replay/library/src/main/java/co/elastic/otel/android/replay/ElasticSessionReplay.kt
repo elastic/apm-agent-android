@@ -56,11 +56,15 @@ object ElasticSessionReplay {
     @JvmStatic
     fun maskView(view: View) {
         view.tag = MASK_VIEW_TAG
+        view.postInvalidate()
+        controller?.notifyMaskTagChanged()
     }
 
     @JvmStatic
     fun unmaskView(view: View) {
         view.tag = UNMASK_VIEW_TAG
+        view.postInvalidate()
+        controller?.notifyMaskTagChanged()
     }
 
     @JvmStatic

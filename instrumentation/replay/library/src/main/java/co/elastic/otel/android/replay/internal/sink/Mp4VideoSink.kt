@@ -71,6 +71,7 @@ internal class Mp4VideoSink(
     private var lastFrameMs: Long = 0L
     private var lastScreenName: String? = null
     private var lastFrameBitmap: Bitmap? = null
+    private var encoderSeededFromStaticRotation: Boolean = false
     private var warnedApiFloor: Boolean = false
 
     private val rotationRunnable = Runnable { onSegmentTimerFired() }
@@ -105,6 +106,7 @@ internal class Mp4VideoSink(
             val encoder = activeEncoder ?: openEncoder(width, height, frame.timestampMs) ?: return
             val ptsUs = ((frame.timestampMs - videoStartMs).coerceAtLeast(0L)) * 1000L
             encoder.encodeFrame(frame.bitmap, ptsUs)
+            encoderSeededFromStaticRotation = false
             lastFrameMs = frame.timestampMs
             lastScreenName = frame.screenName
             retainLastFrameBitmap(frame.bitmap)
@@ -133,10 +135,16 @@ internal class Mp4VideoSink(
     }
 
     private fun onSegmentTimerFired() {
-        finalizeWithStaticTail(minimumEndMs = videoStartMs + config.segmentDurationMs)
+        finalizeWithStaticTail(
+            minimumEndMs = videoStartMs + config.segmentDurationMs,
+            reseedNextSegment = true,
+        )
     }
 
-    private fun finalizeWithStaticTail(minimumEndMs: Long?) {
+    private fun finalizeWithStaticTail(
+        minimumEndMs: Long?,
+        reseedNextSegment: Boolean = false,
+    ) {
         val encoder = activeEncoder ?: return
         if (segmentId.isEmpty()) {
             discardActiveVideo()
@@ -151,9 +159,23 @@ internal class Mp4VideoSink(
             if (retained != null && !retained.isRecycled && targetEndMs - lastFrameMs >= minDeltaMs) {
                 val ptsUs = ((targetEndMs - videoStartMs).coerceAtLeast(0L)) * 1000L
                 encoder.encodeFrame(retained, ptsUs)
+                encoderSeededFromStaticRotation = false
                 lastFrameMs = targetEndMs
+            } else if (encoderSeededFromStaticRotation) {
+                discardActiveVideo()
+                return
             }
-            finalizeActiveVideo()
+            val canReseed = reseedNextSegment && retained != null && !retained.isRecycled
+            finalizeActiveVideo(releaseRetainedBitmap = !canReseed)
+            if (canReseed && retained != null && !retained.isRecycled) {
+                val nextEncoder = openEncoder(retained.width, retained.height, targetEndMs)
+                if (nextEncoder != null) {
+                    nextEncoder.encodeFrame(retained, 0L)
+                    encoderSeededFromStaticRotation = true
+                } else {
+                    releaseLastFrameBitmap()
+                }
+            }
         } catch (t: Throwable) {
             logger.debug("Failed to finalize static MP4 replay segment", t)
             discardActiveVideo()
@@ -206,9 +228,12 @@ internal class Mp4VideoSink(
         }
     }
 
-    private fun finalizeActiveVideo() {
+    private fun finalizeActiveVideo(releaseRetainedBitmap: Boolean = true) {
         scheduler?.removeCallbacks(rotationRunnable)
-        releaseLastFrameBitmap()
+        encoderSeededFromStaticRotation = false
+        if (releaseRetainedBitmap) {
+            releaseLastFrameBitmap()
+        }
         val encoder = activeEncoder ?: return
         activeEncoder = null
         val outputFile = encoder.outputFile
@@ -253,6 +278,7 @@ internal class Mp4VideoSink(
 
     private fun discardActiveVideo() {
         scheduler?.removeCallbacks(rotationRunnable)
+        encoderSeededFromStaticRotation = false
         releaseLastFrameBitmap()
         val encoder = activeEncoder ?: return
         activeEncoder = null

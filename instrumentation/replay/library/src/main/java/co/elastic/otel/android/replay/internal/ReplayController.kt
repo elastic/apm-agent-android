@@ -157,8 +157,14 @@ internal class ReplayController(
             manuallyPaused = true
             recordingGeneration++
             frameCapturer?.pause()
-            postToWorkerLocked { sink?.flush() }
+            val activeSink = sink
+            postToWorkerLocked { activeSink?.flush() }
         }
+    }
+
+    internal fun notifyMaskTagChanged() {
+        val capturer = synchronized(lock) { frameCapturer }
+        capturer?.resetDedupState()
     }
 
     fun resume() {
@@ -381,7 +387,8 @@ internal class ReplayController(
             if (!foreground) {
                 recordingGeneration++
                 frameCapturer?.pause()
-                postToWorkerLocked { sink?.flush() }
+                val activeSink = sink
+                postToWorkerLocked { activeSink?.flush() }
             } else if (sessionSampled && !manuallyPaused) {
                 recordingGeneration++
                 frameCapturer?.resume()

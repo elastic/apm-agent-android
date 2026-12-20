@@ -295,19 +295,44 @@ class Mp4VideoSinkTest {
         )
         assertThat(exporter.finishedLogRecordItems).isEmpty()
 
-        // No further frames arrive, but 5s elapses -> timer finalizes segment and repeats last frame.
+        // No further frames arrive, but 5s elapses -> timer finalizes segment 1 and reseeds segment 2.
         nowMs.set(6_000L)
         shadowOf(Looper.getMainLooper()).idleFor(5, TimeUnit.SECONDS)
 
         assertThat(exporter.finishedLogRecordItems).hasSize(1)
-        val payload = JSONObject(exporter.finishedLogRecordItems.first().bodyValue!!.asString())
+        val payload1 = JSONObject(exporter.finishedLogRecordItems[0].bodyValue!!.asString())
             .getJSONObject("data")
             .getJSONObject("payload")
-        assertThat(payload.getLong("startTimestamp")).isEqualTo(1_000L)
-        assertThat(payload.getLong("endTimestamp")).isEqualTo(6_000L)
-        assertThat(payload.getInt("frameCount")).isEqualTo(2)
-        assertThat(encoders.single().recordedPtsUs).containsExactly(0L, 5_000_000L)
+        assertThat(payload1.getLong("startTimestamp")).isEqualTo(1_000L)
+        assertThat(payload1.getLong("endTimestamp")).isEqualTo(6_000L)
+        assertThat(payload1.getInt("frameCount")).isEqualTo(2)
+        assertThat(encoders[0].recordedPtsUs).containsExactly(0L, 5_000_000L)
+
+        // Another 5s static interval elapses -> timer finalizes segment 2 and reseeds segment 3.
+        nowMs.set(11_000L)
+        shadowOf(Looper.getMainLooper()).idleFor(5, TimeUnit.SECONDS)
+
+        assertThat(exporter.finishedLogRecordItems).hasSize(2)
+        val payload2 = JSONObject(exporter.finishedLogRecordItems[1].bodyValue!!.asString())
+            .getJSONObject("data")
+            .getJSONObject("payload")
+        assertThat(payload2.getLong("startTimestamp")).isEqualTo(6_000L)
+        assertThat(payload2.getLong("endTimestamp")).isEqualTo(11_000L)
+        assertThat(payload2.getInt("frameCount")).isEqualTo(2)
+        assertThat(encoders[1].recordedPtsUs).containsExactly(0L, 5_000_000L)
+
+        // Partial 3s static interval before close -> flushes segment 3 without leaving a trailing stub.
+        nowMs.set(14_000L)
         sink.close()
+
+        assertThat(exporter.finishedLogRecordItems).hasSize(3)
+        val payload3 = JSONObject(exporter.finishedLogRecordItems[2].bodyValue!!.asString())
+            .getJSONObject("data")
+            .getJSONObject("payload")
+        assertThat(payload3.getLong("startTimestamp")).isEqualTo(11_000L)
+        assertThat(payload3.getLong("endTimestamp")).isEqualTo(14_000L)
+        assertThat(payload3.getInt("frameCount")).isEqualTo(2)
+        assertThat(encoders[2].recordedPtsUs).containsExactly(0L, 3_000_000L)
     }
 
     @Test

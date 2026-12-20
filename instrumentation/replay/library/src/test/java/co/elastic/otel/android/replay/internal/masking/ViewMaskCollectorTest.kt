@@ -666,6 +666,31 @@ class ViewMaskCollectorTest {
         assertThat(rects).containsExactly(Rect(10, 20, 390, 220))
     }
 
+    @Test
+    fun `password inputType on plain TextView stays masked inside UNMASK subtree`() {
+        val context = RuntimeEnvironment.getApplication()
+        val root = FrameLayout(context)
+        val unmaskedContainer = FrameLayout(context).apply {
+            ElasticSessionReplay.unmaskView(this)
+        }
+        val passwordTextView = TextView(context).apply {
+            text = "top-secret-pin"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        }
+        unmaskedContainer.addView(passwordTextView)
+        root.addView(unmaskedContainer)
+
+        layoutView(root, 0, 0, 400, 400)
+        layoutView(unmaskedContainer, 0, 0, 400, 400)
+        layoutView(passwordTextView, 20, 30, 220, 80)
+
+        val rects = ViewMaskCollector.collect(
+            root,
+            ReplayConfiguration(enabled = true, maskAllText = false, maskAllImages = false, maskAllInputs = false),
+        )
+        assertThat(rects).containsExactly(Rect(20, 30, 220, 80))
+    }
+
     private fun layoutView(view: View, left: Int, top: Int, right: Int, bottom: Int) {
         view.measure(
             View.MeasureSpec.makeMeasureSpec(right - left, View.MeasureSpec.EXACTLY),

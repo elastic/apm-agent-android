@@ -148,7 +148,8 @@ internal object ViewMaskCollector {
         }
 
         // Password fields stay masked even inside an UNMASK subtree or if explicitly tagged UNMASK.
-        if (clippedSelfRect != null && view is EditText && isPasswordInput(view.inputType)) {
+        // Check TextView (EditText's superclass) so password-typed TextViews are also caught.
+        if (clippedSelfRect != null && view is TextView && isPasswordInput(view.inputType)) {
             out.add(clippedSelfRect)
             return
         }

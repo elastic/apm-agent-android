@@ -185,7 +185,9 @@ internal object ViewMaskCollector {
                     }
                 }
                 view is ImageView -> {
-                    if (config.maskAllImages && view.drawable != null) {
+                    if (config.maskAllImages &&
+                        (view.drawable != null || view.background != null || view.foreground != null)
+                    ) {
                         out.add(clippedSelfRect)
                         return
                     }

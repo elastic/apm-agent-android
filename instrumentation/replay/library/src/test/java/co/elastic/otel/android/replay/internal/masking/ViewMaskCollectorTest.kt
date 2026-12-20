@@ -743,6 +743,34 @@ class ViewMaskCollectorTest {
         assertThat(rects).containsExactly(Rect(10, 20, 300, 100))
     }
 
+    @Test
+    fun `maskAllImages masks ImageView background and foreground drawables when drawable is null`() {
+        val context = RuntimeEnvironment.getApplication()
+        val root = FrameLayout(context)
+
+        val bgImage = ImageView(context).apply { background = ColorDrawable(Color.MAGENTA) }
+        val fgImage = ImageView(context).apply { foreground = ColorDrawable(Color.YELLOW) }
+        val emptyImage = ImageView(context)
+
+        root.addView(bgImage)
+        root.addView(fgImage)
+        root.addView(emptyImage)
+
+        layoutView(root, 0, 0, 400, 400)
+        layoutView(bgImage, 10, 10, 110, 110)
+        layoutView(fgImage, 10, 130, 110, 230)
+        layoutView(emptyImage, 10, 250, 110, 350)
+
+        val rects = ViewMaskCollector.collect(
+            root,
+            ReplayConfiguration(enabled = true, maskAllText = false, maskAllImages = true, maskAllInputs = false),
+        )
+        assertThat(rects).containsExactlyInAnyOrder(
+            Rect(10, 10, 110, 110),
+            Rect(10, 130, 110, 230),
+        )
+    }
+
     private fun layoutView(view: View, left: Int, top: Int, right: Int, bottom: Int) {
         view.measure(
             View.MeasureSpec.makeMeasureSpec(right - left, View.MeasureSpec.EXACTLY),

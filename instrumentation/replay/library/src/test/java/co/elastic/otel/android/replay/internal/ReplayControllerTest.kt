@@ -460,4 +460,25 @@ class ReplayControllerTest {
         assertThat(startedSessions).containsExactly(sampledSession)
         controller.close()
     }
+
+    @Test
+    fun `WindowWatcher marshals background-thread start and close onto the main thread`() {
+        val watcher = co.elastic.otel.android.replay.internal.window.WindowWatcher(
+            onDraw = {},
+            onTouch = {},
+        )
+        val bgError = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+        val worker = Thread {
+            try {
+                watcher.start()
+                watcher.close()
+            } catch (t: Throwable) {
+                bgError.set(t)
+            }
+        }
+        worker.start()
+        worker.join(5_000L)
+        assertThat(bgError.get()).isNull()
+        org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+    }
 }

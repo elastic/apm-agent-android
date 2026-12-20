@@ -135,15 +135,24 @@ internal object ComposeMaskCollector {
         val shouldMask = if (nodeTag == ViewMaskCollector.TagOverride.UNMASK) {
             false
         } else {
+            val modifierFlags = inspectModifiers(node, layoutInfo)
             shouldMaskSemantics(semantics, config) ||
-                (config.maskAllImages && hasImagePainterModifier(node, layoutInfo))
+                (config.maskAllText && modifierFlags.hasTextModifier) ||
+                (config.maskAllImages && modifierFlags.hasImagePainter)
         }
 
         if (shouldMask && visibleRect != null && !visibleRect.isEmpty) {
             out.add(visibleRect)
-            return
+            if (semantics?.isClearingSemantics != true) {
+                return
+            }
         }
 
+        val childTag = if (shouldMask && semantics?.isClearingSemantics == true) {
+            ViewMaskCollector.TagOverride.MASK
+        } else {
+            nodeTag
+        }
         val children = readChildren(node)
         for (child in children) {
             if (child != null) {
@@ -153,7 +162,7 @@ internal object ComposeMaskCollector {
                     rootOriginX = rootOriginX,
                     rootOriginY = rootOriginY,
                     config = config,
-                    inheritedTag = nodeTag,
+                    inheritedTag = childTag,
                     out = out,
                 )
             }
@@ -255,6 +264,13 @@ internal object ComposeMaskCollector {
         if (isPasswordSemantics(semantics)) {
             return true
         }
+        // Fail closed when semantics were explicitly cleared (e.g. Modifier.clearAndSetSemantics {})
+        // so text or images whose semantics were stripped cannot bypass masking.
+        if (semantics.isClearingSemantics &&
+            (config.maskAllText || config.maskAllImages || config.maskAllInputs)
+        ) {
+            return true
+        }
         if ((config.maskAllInputs || config.maskAllText) &&
             (semantics.contains(SemanticsProperties.EditableText) ||
                 semantics.contains(SemanticsProperties.InputText))
@@ -267,13 +283,20 @@ internal object ComposeMaskCollector {
         return false
     }
 
-    private fun hasImagePainterModifier(node: Any, layoutInfo: LayoutInfo?): Boolean {
+    private data class ModifierMaskFlags(
+        val hasImagePainter: Boolean = false,
+        val hasTextModifier: Boolean = false,
+    )
+
+    private fun inspectModifiers(node: Any, layoutInfo: LayoutInfo?): ModifierMaskFlags {
         val modifiers = layoutInfo?.getModifierInfo() ?: run {
             val getModifierInfo = findMethod(node.javaClass, "getModifierInfo")
                 ?: throw ReflectionMismatchException("Missing Compose getModifierInfo on ${node.javaClass.name}")
             getModifierInfo.invoke(node) as? List<*>
                 ?: throw ReflectionMismatchException("Unexpected Compose getModifierInfo return type")
         }
+        var hasImagePainter = false
+        var hasTextModifier = false
         for (info in modifiers) {
             if (info == null) {
                 continue
@@ -286,11 +309,24 @@ internal object ComposeMaskCollector {
                 modMethod.invoke(info)
                     ?: throw ReflectionMismatchException("Null modifier from ${info.javaClass.name}")
             }
-            if (modifier.javaClass.name.contains("PainterElement")) {
-                return true
+            val name = modifier.javaClass.name
+            if (name.contains("PainterElement")) {
+                hasImagePainter = true
+            }
+            if (name.contains("TextStringSimpleElement") ||
+                name.contains("TextAnnotatedStringElement") ||
+                name.contains("SelectableTextAnnotatedStringElement")
+            ) {
+                hasTextModifier = true
+            }
+            if (hasImagePainter && hasTextModifier) {
+                break
             }
         }
-        return false
+        return ModifierMaskFlags(
+            hasImagePainter = hasImagePainter,
+            hasTextModifier = hasTextModifier,
+        )
     }
 
     private fun getRootLayoutNode(composeView: View): Any? {

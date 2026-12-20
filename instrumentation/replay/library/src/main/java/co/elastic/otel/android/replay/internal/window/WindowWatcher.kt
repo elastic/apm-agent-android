@@ -20,6 +20,8 @@ package co.elastic.otel.android.replay.internal.window
 
 import android.annotation.SuppressLint
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewTreeObserver
@@ -28,6 +30,7 @@ import co.elastic.otel.android.common.internal.logging.Elog
 import java.io.Closeable
 import java.lang.reflect.Field
 import java.util.WeakHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * This class is internal and is hence not for public use. Its APIs are unstable and can change at
@@ -47,42 +50,57 @@ internal data class TouchPoint(
 internal class WindowWatcher(
     private val onDraw: (View) -> Unit,
     private val onTouch: (TouchPoint) -> Unit,
+    private val mainHandler: Handler = Handler(Looper.getMainLooper()),
 ) : Closeable {
 
     private val logger = Elog.getLogger()
     private val drawListeners = WeakHashMap<View, ViewTreeObserver.OnDrawListener>()
     private val wrappedWindows = WeakHashMap<Window, TouchInterceptCallback>()
+    @Volatile
     private var spyList: RootViewsSpyList? = null
-    private var started = false
+    private val started = AtomicBoolean(false)
 
     fun start() {
-        if (started) {
+        if (!started.compareAndSet(false, true)) {
             return
         }
-        started = true
-        installWindowManagerSpy()
+        runOnMainThread {
+            if (started.get()) {
+                installWindowManagerSpy()
+            }
+        }
     }
 
     fun watchRootView(rootView: View, explicitWindow: Window? = null) {
-        attachDrawListener(rootView)
-        val window = explicitWindow ?: extractWindow(rootView)
-        if (window != null) {
-            wrapWindowCallback(window)
+        runOnMainThread {
+            attachDrawListener(rootView)
+            val window = explicitWindow ?: extractWindow(rootView)
+            if (window != null) {
+                wrapWindowCallback(window)
+            }
         }
     }
 
     fun unwatchRootView(rootView: View) {
-        detachDrawListener(rootView)
-        val window = extractWindow(rootView)
-        if (window != null) {
-            unwrapWindowCallback(window)
+        runOnMainThread {
+            detachDrawListener(rootView)
+            val window = extractWindow(rootView)
+            if (window != null) {
+                unwrapWindowCallback(window)
+            }
         }
     }
 
     fun getActiveRootViews(): List<View> {
         val current = spyList
         if (current != null) {
-            return current.toList()
+            val wmg = windowManagerGlobalInstance
+            val wmgLock = getWindowManagerLock(wmg)
+            return if (wmgLock != null) {
+                synchronized(wmgLock) { current.toList() }
+            } else {
+                current.toList()
+            }
         }
         return readRawWindowManagerViews()
     }
@@ -90,25 +108,34 @@ internal class WindowWatcher(
     fun getWindow(rootView: View): Window? = extractWindow(rootView)
 
     override fun close() {
-        if (!started) {
+        if (!started.compareAndSet(true, false)) {
             return
         }
-        started = false
-        uninstallWindowManagerSpy()
-        synchronized(drawListeners) {
-            for ((view, listener) in drawListeners.entries.toList()) {
-                val observer = view.viewTreeObserver
-                if (observer.isAlive) {
-                    observer.removeOnDrawListener(listener)
+        runOnMainThread {
+            uninstallWindowManagerSpy()
+            synchronized(drawListeners) {
+                for ((view, listener) in drawListeners.entries.toList()) {
+                    val observer = view.viewTreeObserver
+                    if (observer.isAlive) {
+                        observer.removeOnDrawListener(listener)
+                    }
                 }
+                drawListeners.clear()
             }
-            drawListeners.clear()
+            synchronized(wrappedWindows) {
+                for (window in wrappedWindows.keys.toList()) {
+                    unwrapWindowCallback(window)
+                }
+                wrappedWindows.clear()
+            }
         }
-        synchronized(wrappedWindows) {
-            for (window in wrappedWindows.keys.toList()) {
-                unwrapWindowCallback(window)
-            }
-            wrappedWindows.clear()
+    }
+
+    private fun runOnMainThread(action: () -> Unit) {
+        if (Looper.myLooper() == mainHandler.looper) {
+            action()
+        } else {
+            mainHandler.post(action)
         }
     }
 
@@ -117,16 +144,23 @@ internal class WindowWatcher(
         try {
             val wmg = windowManagerGlobalInstance ?: return
             val field = viewsField ?: return
-            @Suppress("UNCHECKED_CAST")
-            val existing = field.get(wmg) as? ArrayList<View> ?: return
-            val spy = RootViewsSpyList(
-                onAdded = { view -> watchRootView(view) },
-                onRemoved = { view -> unwatchRootView(view) },
-            )
-            spy.addAllInitial(existing)
-            field.set(wmg, spy)
-            spyList = spy
-            for (view in existing.toList()) {
+            val wmgLock = getWindowManagerLock(wmg) ?: wmg
+            val snapshot: List<View> = synchronized(wmgLock) {
+                if (!started.get() || spyList != null) {
+                    return
+                }
+                @Suppress("UNCHECKED_CAST")
+                val existing = field.get(wmg) as? ArrayList<View> ?: return
+                val spy = RootViewsSpyList(
+                    onAdded = { view -> watchRootView(view) },
+                    onRemoved = { view -> unwatchRootView(view) },
+                )
+                spy.addAllInitial(existing)
+                field.set(wmg, spy)
+                spyList = spy
+                existing.toList()
+            }
+            for (view in snapshot) {
                 watchRootView(view)
             }
         } catch (t: Throwable) {
@@ -135,15 +169,25 @@ internal class WindowWatcher(
     }
 
     private fun uninstallWindowManagerSpy() {
-        val spy = spyList ?: return
-        spyList = null
         try {
-            val wmg = windowManagerGlobalInstance ?: return
-            val field = viewsField ?: return
-            if (field.get(wmg) === spy) {
-                field.set(wmg, ArrayList<View>(spy))
+            val wmg = windowManagerGlobalInstance ?: run {
+                spyList = null
+                return
+            }
+            val field = viewsField ?: run {
+                spyList = null
+                return
+            }
+            val wmgLock = getWindowManagerLock(wmg) ?: wmg
+            synchronized(wmgLock) {
+                val spy = spyList ?: return
+                spyList = null
+                if (field.get(wmg) === spy) {
+                    field.set(wmg, ArrayList<View>(spy))
+                }
             }
         } catch (_: Throwable) {
+            spyList = null
             // Best-effort restore on close.
         }
     }
@@ -152,9 +196,12 @@ internal class WindowWatcher(
         return try {
             val wmg = windowManagerGlobalInstance ?: return emptyList()
             val field = viewsField ?: return emptyList()
-            @Suppress("UNCHECKED_CAST")
-            val list = field.get(wmg) as? List<View> ?: return emptyList()
-            list.toList()
+            val wmgLock = getWindowManagerLock(wmg) ?: wmg
+            synchronized(wmgLock) {
+                @Suppress("UNCHECKED_CAST")
+                val list = field.get(wmg) as? List<View> ?: return emptyList()
+                list.toList()
+            }
         } catch (_: Throwable) {
             emptyList()
         }
@@ -284,6 +331,27 @@ internal class WindowWatcher(
                 windowManagerGlobalClass?.getDeclaredField("mViews")?.apply {
                     isAccessible = true
                 }
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        private val lockField: Field? by lazy {
+            try {
+                windowManagerGlobalClass?.getDeclaredField("mLock")?.apply {
+                    isAccessible = true
+                }
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        private fun getWindowManagerLock(wmg: Any?): Any? {
+            if (wmg == null) {
+                return null
+            }
+            return try {
+                lockField?.get(wmg)
             } catch (_: Throwable) {
                 null
             }

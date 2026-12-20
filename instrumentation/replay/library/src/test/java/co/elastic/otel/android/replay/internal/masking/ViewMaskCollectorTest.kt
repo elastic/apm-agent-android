@@ -812,6 +812,52 @@ class ViewMaskCollectorTest {
         photo.recycle()
     }
 
+    private class FakeTextStringSimpleElement
+    private class FakeModifierInfo(private val mod: Any) {
+        @Suppress("unused")
+        fun getModifier(): Any = mod
+    }
+
+    @Test
+    fun `ComposeMaskCollector masks cleared semantics and text drawing modifiers while respecting UNMASK`() {
+        val clearedTextNode = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(10f, 10f, 200f, 60f),
+            semantics = SemanticsConfiguration().apply { isClearingSemantics = true },
+        )
+        val unmaskedClearedNode = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(10f, 70f, 200f, 120f),
+            semantics = SemanticsConfiguration().apply {
+                isClearingSemantics = true
+                set(SemanticsProperties.TestTag, ElasticSessionReplay.UNMASK_VIEW_TAG)
+            },
+        )
+        val modifierTextNode = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(10f, 130f, 200f, 180f),
+            semantics = SemanticsConfiguration(),
+            modifiers = listOf(FakeModifierInfo(FakeTextStringSimpleElement())),
+        )
+        val root = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(0f, 0f, 400f, 400f),
+            semantics = SemanticsConfiguration(),
+            children = listOf(clearedTextNode, unmaskedClearedNode, modifierTextNode),
+        )
+
+        val out = mutableListOf<Rect>()
+        ComposeMaskCollector.walkNode(
+            node = root,
+            clipRect = Rect(0, 0, 400, 400),
+            rootOriginX = 0,
+            rootOriginY = 0,
+            config = ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+            inheritedTag = ViewMaskCollector.TagOverride.NONE,
+            out = out,
+        )
+        assertThat(out).containsExactlyInAnyOrder(
+            Rect(10, 10, 200, 60),
+            Rect(10, 130, 200, 180),
+        )
+    }
+
     private fun layoutView(view: View, left: Int, top: Int, right: Int, bottom: Int) {
         view.measure(
             View.MeasureSpec.makeMeasureSpec(right - left, View.MeasureSpec.EXACTLY),

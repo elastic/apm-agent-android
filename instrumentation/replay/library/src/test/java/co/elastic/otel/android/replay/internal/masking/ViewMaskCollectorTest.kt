@@ -25,6 +25,7 @@ import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.LayerDrawable
 import android.text.InputType
+import android.view.SurfaceView
 import android.view.View
 import android.webkit.WebView
 import android.widget.EditText
@@ -856,6 +857,129 @@ class ViewMaskCollectorTest {
             Rect(10, 10, 200, 60),
             Rect(10, 130, 200, 180),
         )
+    }
+
+    private open class CustomChartView(context: android.content.Context) : View(context)
+    private class BarChartView(context: android.content.Context) : CustomChartView(context)
+    private class CustomChartContainer(context: android.content.Context) : FrameLayout(context)
+    private open class CustomBadgeTextView(context: android.content.Context) : TextView(context)
+    private class BrandContainer(context: android.content.Context) : FrameLayout(context)
+
+    @Test
+    fun `maskViewClasses matches subclasses, beats unmaskViewClasses and ancestor UNMASK, respects direct UNMASK, and propagates across unclipped ViewGroup`() {
+        val context = RuntimeEnvironment.getApplication()
+        val root = FrameLayout(context)
+
+        val unmaskedAncestor = FrameLayout(context).apply {
+            ElasticSessionReplay.unmaskView(this)
+        }
+        val nestedChart = BarChartView(context) // subclass inside UNMASK ancestor -> still masked
+        val directlyUnmaskedChart = CustomChartView(context).apply {
+            ElasticSessionReplay.unmaskView(this) // direct UNMASK overrides maskViewClasses
+        }
+        unmaskedAncestor.addView(nestedChart)
+        unmaskedAncestor.addView(directlyUnmaskedChart)
+
+        val unclippedMaskedGroup = CustomChartContainer(context).apply {
+            clipChildren = false
+        }
+        val overflowingChild = View(context)
+        unclippedMaskedGroup.addView(overflowingChild)
+
+        root.addView(unmaskedAncestor)
+        root.addView(unclippedMaskedGroup)
+
+        layoutView(root, 0, 0, 400, 600)
+        layoutView(unmaskedAncestor, 0, 0, 400, 300)
+        layoutView(nestedChart, 10, 10, 160, 110)
+        layoutView(directlyUnmaskedChart, 10, 130, 160, 230)
+        layoutView(unclippedMaskedGroup, 10, 320, 110, 370)
+        layoutView(overflowingChild, 0, 60, 140, 120) // overflows to (10, 380, 150, 440) in root
+
+        // Put CustomChartView in both sets to verify maskViewClasses wins on conflict,
+        // and mutate the original set afterward to verify defensive copying.
+        val mutableMask = mutableSetOf<Class<out View>>(
+            CustomChartView::class.java,
+            CustomChartContainer::class.java,
+        )
+        val mutableUnmask = mutableSetOf<Class<out View>>(CustomChartView::class.java)
+        val config = ReplayConfiguration(
+            enabled = true,
+            maskAllText = false,
+            maskAllImages = false,
+            maskAllInputs = false,
+            maskViewClasses = mutableMask,
+            unmaskViewClasses = mutableUnmask,
+        )
+        mutableMask.clear()
+        mutableUnmask.clear()
+
+        val rects = ViewMaskCollector.collect(root, config)
+        assertThat(rects).containsExactlyInAnyOrder(
+            Rect(10, 10, 160, 110),
+            Rect(10, 320, 110, 370),
+            Rect(10, 380, 150, 440),
+        )
+    }
+
+    @Test
+    fun `unmaskViewClasses suppresses default maskAll rules on matched view only and stays fail-closed for passwords, surfaces, and MASK tags`() {
+        val context = RuntimeEnvironment.getApplication()
+        val root = FrameLayout(context)
+        val photo = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+        val photoDrawable = BitmapDrawable(context.resources, photo)
+
+        val unmaskedBadge = CustomBadgeTextView(context).apply { text = "Live" }
+        val maskedTaggedBadge = CustomBadgeTextView(context).apply {
+            text = "Tagged Secret"
+            ElasticSessionReplay.maskView(this)
+        }
+        val passwordBadge = CustomBadgeTextView(context).apply {
+            text = "hunter2"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        val brandContainer = BrandContainer(context).apply {
+            background = photoDrawable
+        }
+        val childSecretText = TextView(context).apply { text = "Child Secret" }
+        brandContainer.addView(childSecretText)
+
+        val surface = SurfaceView(context)
+
+        root.addView(unmaskedBadge)
+        root.addView(maskedTaggedBadge)
+        root.addView(passwordBadge)
+        root.addView(brandContainer)
+        root.addView(surface)
+
+        layoutView(root, 0, 0, 400, 600)
+        layoutView(unmaskedBadge, 10, 10, 200, 50)
+        layoutView(maskedTaggedBadge, 10, 60, 200, 100)
+        layoutView(passwordBadge, 10, 110, 200, 150)
+        layoutView(brandContainer, 10, 160, 210, 260)
+        layoutView(childSecretText, 10, 10, 190, 60) // (20, 170, 200, 220) in root
+        layoutView(surface, 10, 280, 210, 380)
+
+        val config = ReplayConfiguration(
+            enabled = true,
+            maskAllText = true,
+            maskAllImages = true,
+            maskAllInputs = true,
+            unmaskViewClasses = setOf(
+                CustomBadgeTextView::class.java,
+                BrandContainer::class.java,
+                SurfaceView::class.java,
+            ),
+        )
+
+        val rects = ViewMaskCollector.collect(root, config)
+        assertThat(rects).containsExactlyInAnyOrder(
+            Rect(10, 60, 200, 100), // maskedTaggedBadge (MASK_VIEW_TAG beats unmaskViewClasses)
+            Rect(10, 110, 200, 150), // passwordBadge (password always fail-closed)
+            Rect(20, 170, 200, 220), // childSecretText (unmaskViewClasses does not propagate to children)
+            Rect(10, 280, 210, 380), // surface (opaque surface ignores unmaskViewClasses)
+        )
+        photo.recycle()
     }
 
     private fun layoutView(view: View, left: Int, top: Int, right: Int, bottom: Int) {

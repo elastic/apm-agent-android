@@ -130,6 +130,7 @@ internal object ViewMaskCollector {
         }
         val tagOverride = if (directTag != TagOverride.NONE) directTag else inheritedTag
 
+        // 1. MASK_VIEW_TAG (direct or inherited) always masks.
         if (tagOverride == TagOverride.MASK) {
             if (clippedSelfRect != null) {
                 out.add(clippedSelfRect)
@@ -137,6 +138,31 @@ internal object ViewMaskCollector {
             if (!allowsUnclippedChildren) {
                 return
             }
+        }
+
+        // 2. Password fields stay masked even inside an UNMASK subtree, if tagged UNMASK,
+        //    or if listed in unmaskViewClasses.
+        if (clippedSelfRect != null && view is TextView && isPasswordInput(view.inputType)) {
+            out.add(clippedSelfRect)
+            return
+        }
+
+        // 3. maskViewClasses masks unless directly tagged UNMASK (not bypassed by ancestor UNMASK),
+        //    propagates MASK to children when clipChildren=false, and beats unmaskViewClasses.
+        val effectiveTag = if (
+            tagOverride != TagOverride.MASK &&
+            directTag != TagOverride.UNMASK &&
+            matchesAnyClass(view, config.effectiveMaskViewClasses)
+        ) {
+            if (clippedSelfRect != null) {
+                out.add(clippedSelfRect)
+            }
+            if (!allowsUnclippedChildren) {
+                return
+            }
+            TagOverride.MASK
+        } else {
+            tagOverride
         }
 
         if (clippedSelfRect != null &&
@@ -148,23 +174,16 @@ internal object ViewMaskCollector {
                 rootOriginX = rootOriginX,
                 rootOriginY = rootOriginY,
                 config = config,
-                initialTag = tagOverride,
+                initialTag = effectiveTag,
                 out = out,
             )
             // Continue traversing ViewGroup children so native views hosted via Compose AndroidView
             // (WebView, EditText/password, ImageView, tagged views) are also masked.
         }
 
-        // Password fields stay masked even inside an UNMASK subtree or if explicitly tagged UNMASK.
-        // Check TextView (EditText's superclass) so password-typed TextViews are also caught.
-        if (clippedSelfRect != null && view is TextView && isPasswordInput(view.inputType)) {
-            out.add(clippedSelfRect)
-            return
-        }
-
-        // Opaque surfaces require a direct UNMASK tag on the view itself so an ancestor UNMASK
-        // container never silently exposes embedded web or surface content.
-        if (clippedSelfRect != null && tagOverride != TagOverride.MASK &&
+        // 4. Opaque surfaces require a direct UNMASK tag on the view itself so neither an ancestor
+        //    UNMASK container nor unmaskViewClasses can silently expose web or surface content.
+        if (clippedSelfRect != null && effectiveTag != TagOverride.MASK &&
             (view is WebView || view is SurfaceView || view is TextureView)
         ) {
             if (directTag != TagOverride.UNMASK) {
@@ -173,7 +192,17 @@ internal object ViewMaskCollector {
             }
         }
 
-        if (clippedSelfRect != null && tagOverride != TagOverride.UNMASK && tagOverride != TagOverride.MASK) {
+        // 5. unmaskViewClasses suppresses only default maskAll* rules on the matched view itself
+        //    and does not propagate to children.
+        val matchedUnmaskClass = effectiveTag != TagOverride.UNMASK &&
+            effectiveTag != TagOverride.MASK &&
+            matchesAnyClass(view, config.effectiveUnmaskViewClasses)
+
+        if (clippedSelfRect != null &&
+            effectiveTag != TagOverride.UNMASK &&
+            effectiveTag != TagOverride.MASK &&
+            !matchedUnmaskClass
+        ) {
             when {
                 config.maskAllImages &&
                     (isImageBearingDrawable(view.background) || isImageBearingDrawable(view.foreground)) -> {
@@ -236,11 +265,23 @@ internal object ViewMaskCollector {
                     rootOriginX = rootOriginX,
                     rootOriginY = rootOriginY,
                     config = config,
-                    inheritedTag = tagOverride,
+                    inheritedTag = effectiveTag,
                     out = out,
                 )
             }
         }
+    }
+
+    private fun matchesAnyClass(view: View, classes: Set<Class<out View>>): Boolean {
+        if (classes.isEmpty()) {
+            return false
+        }
+        for (cls in classes) {
+            if (cls.isInstance(view)) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun hasCompoundDrawable(textView: TextView): Boolean {

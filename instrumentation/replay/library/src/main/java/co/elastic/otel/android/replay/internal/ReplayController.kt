@@ -84,8 +84,9 @@ internal class ReplayController(
         if (closed.get()) {
             return
         }
+        val effectiveConfig = newConfig.withImmutableClassSets()
         // Query sessionObserver outside controller lock to prevent lock-order inversion with SessionManager.
-        val observedSessionId = if (newConfig.enabled && isApiSupported()) {
+        val observedSessionId = if (effectiveConfig.enabled && isApiSupported()) {
             sessionObserver?.getCurrentSessionId()
         } else {
             null
@@ -99,12 +100,12 @@ internal class ReplayController(
             }
             val wasEnabled = config.enabled
             val previousConfig = config
-            val sinkConfigChanged = config.maxChunkBytes != newConfig.maxChunkBytes ||
-                config.videoBitRate != newConfig.videoBitRate ||
-                config.segmentDurationMs != newConfig.segmentDurationMs
-            config = newConfig
+            val sinkConfigChanged = config.maxChunkBytes != effectiveConfig.maxChunkBytes ||
+                config.videoBitRate != effectiveConfig.videoBitRate ||
+                config.segmentDurationMs != effectiveConfig.segmentDurationMs
+            config = effectiveConfig
 
-            if (!newConfig.enabled) {
+            if (!effectiveConfig.enabled) {
                 if (wasEnabled) {
                     pendingTeardown = teardownLocked()
                 }
@@ -117,22 +118,24 @@ internal class ReplayController(
                     pendingTeardown = teardownLocked()
                 }
             } else if (!active) {
-                startLocked(newConfig, observedSessionId)
+                startLocked(effectiveConfig, observedSessionId)
                 startedNow = true
             } else if (sinkConfigChanged) {
                 pendingTeardown = teardownLocked()
-                startLocked(newConfig, observedSessionId)
+                startLocked(effectiveConfig, observedSessionId)
                 startedNow = true
             } else {
-                val maskingChanged = previousConfig.maskAllText != newConfig.maskAllText ||
-                    previousConfig.maskAllImages != newConfig.maskAllImages ||
-                    previousConfig.maskAllInputs != newConfig.maskAllInputs
-                if (previousConfig != newConfig) {
+                val maskingChanged = previousConfig.maskAllText != effectiveConfig.maskAllText ||
+                    previousConfig.maskAllImages != effectiveConfig.maskAllImages ||
+                    previousConfig.maskAllInputs != effectiveConfig.maskAllInputs ||
+                    previousConfig.effectiveMaskViewClasses != effectiveConfig.effectiveMaskViewClasses ||
+                    previousConfig.effectiveUnmaskViewClasses != effectiveConfig.effectiveUnmaskViewClasses
+                if (previousConfig != effectiveConfig || maskingChanged) {
                     recordingGeneration++
                 }
-                frameCapturer?.updateConfiguration(newConfig)
+                frameCapturer?.updateConfiguration(effectiveConfig)
                 val sessionId = currentSessionId ?: observedSessionId
-                val shouldSampleNow = ReplaySampler.shouldSample(sessionId, newConfig.sampleRate)
+                val shouldSampleNow = ReplaySampler.shouldSample(sessionId, effectiveConfig.sampleRate)
                 if (shouldSampleNow != sessionSampled) {
                     beginSessionSegmentLocked(sessionId, force = true)
                 } else if (maskingChanged) {

@@ -452,6 +452,32 @@ class ReplayControllerTest {
         controller.flush()
         assertThat(flushes.size).isGreaterThan(flushesBeforePrivacyChange + 1)
 
+        // Updating maskViewClasses or unmaskViewClasses must also flush the sink at the privacy boundary.
+        val flushesBeforeMaskClasses = flushes.size
+        controller.updateConfiguration(
+            ReplayConfiguration(
+                enabled = true,
+                sampleRate = 0.5,
+                maskAllText = true,
+                maskViewClasses = setOf(android.view.View::class.java),
+            ),
+        )
+        controller.flush()
+        assertThat(flushes.size).isGreaterThan(flushesBeforeMaskClasses + 1)
+
+        val flushesBeforeUnmaskClasses = flushes.size
+        controller.updateConfiguration(
+            ReplayConfiguration(
+                enabled = true,
+                sampleRate = 0.5,
+                maskAllText = true,
+                maskViewClasses = setOf(android.view.View::class.java),
+                unmaskViewClasses = setOf(android.widget.TextView::class.java),
+            ),
+        )
+        controller.flush()
+        assertThat(flushes.size).isGreaterThan(flushesBeforeUnmaskClasses + 1)
+
         // Simulate rotation from sampled A -> unsampled B right after observedSessionId snapshot.
         rotateOnRead = true
         controller.updateConfiguration(ReplayConfiguration(enabled = true, sampleRate = 0.5, maskAllImages = false))

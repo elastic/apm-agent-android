@@ -113,8 +113,12 @@ internal class FrameCapturer(
 
     fun updateConfiguration(configuration: ReplayConfiguration) {
         val previous = config
-        config = configuration
-        if (previous != configuration) {
+        val effective = configuration.withImmutableClassSets()
+        config = effective
+        if (previous != effective ||
+            previous.effectiveMaskViewClasses != effective.effectiveMaskViewClasses ||
+            previous.effectiveUnmaskViewClasses != effective.effectiveUnmaskViewClasses
+        ) {
             // Invalidate any in-flight capture holding the previous privacy/masking configuration.
             invalidateInFlightAndDedup()
         } else {

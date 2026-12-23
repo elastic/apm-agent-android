@@ -44,9 +44,10 @@ object ElasticSessionReplay {
 
     @JvmStatic
     fun configure(configuration: ReplayConfiguration) {
+        val snapshot = configuration.withImmutableClassSets()
         synchronized(stateLock) {
-            this.configuration = configuration
-            controller?.updateConfiguration(configuration)
+            this.configuration = snapshot
+            controller?.updateConfiguration(snapshot)
         }
     }
 

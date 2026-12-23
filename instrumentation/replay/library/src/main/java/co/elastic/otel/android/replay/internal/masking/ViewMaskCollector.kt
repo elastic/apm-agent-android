@@ -128,7 +128,11 @@ internal object ViewMaskCollector {
             ElasticSessionReplay.UNMASK_VIEW_TAG -> TagOverride.UNMASK
             else -> TagOverride.NONE
         }
-        val tagOverride = if (directTag != TagOverride.NONE) directTag else inheritedTag
+        val tagOverride = when {
+            inheritedTag == TagOverride.MASK || directTag == TagOverride.MASK -> TagOverride.MASK
+            directTag != TagOverride.NONE -> directTag
+            else -> inheritedTag
+        }
 
         // 1. MASK_VIEW_TAG (direct or inherited) always masks.
         if (tagOverride == TagOverride.MASK) {

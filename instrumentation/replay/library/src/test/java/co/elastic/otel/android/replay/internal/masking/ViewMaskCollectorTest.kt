@@ -35,10 +35,21 @@ import android.widget.TextView
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.layout.AlignmentLine
 import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.semantics.AccessibilityAction
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsConfiguration
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.MultiParagraph
+import androidx.compose.ui.text.TextLayoutInput
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.createFontFamilyResolver
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import co.elastic.otel.android.replay.ElasticSessionReplay
 import co.elastic.otel.android.replay.ReplayConfiguration
 import org.assertj.core.api.Assertions.assertThat
@@ -813,7 +824,9 @@ class ViewMaskCollectorTest {
         photo.recycle()
     }
 
-    private class FakeTextStringSimpleElement
+    private class FakeTextStringSimpleElement(
+        @Suppress("unused") val overflow: Int = 1,
+    )
     private class FakeModifierInfo(private val mod: Any) {
         @Suppress("unused")
         fun getModifier(): Any = mod
@@ -980,6 +993,186 @@ class ViewMaskCollectorTest {
             Rect(10, 280, 210, 380), // surface (opaque surface ignores unmaskViewClasses)
         )
         photo.recycle()
+    }
+
+    @Test
+    fun `inherited MASK stays dominant over directly tagged UNMASK overflowing descendants in Views and Compose`() {
+        val context = RuntimeEnvironment.getApplication()
+        val root = FrameLayout(context)
+
+        val maskedParent = FrameLayout(context).apply {
+            clipChildren = false
+            ElasticSessionReplay.maskView(this)
+        }
+        val overflowingUnmaskedChild = TextView(context).apply {
+            text = "Overflowing secret"
+            ElasticSessionReplay.unmaskView(this)
+        }
+        maskedParent.addView(overflowingUnmaskedChild)
+        root.addView(maskedParent)
+
+        layoutView(root, 0, 0, 400, 400)
+        layoutView(maskedParent, 10, 10, 110, 60)
+        layoutView(overflowingUnmaskedChild, 0, 70, 240, 120) // (10, 80, 250, 130) in root
+
+        val viewRects = ViewMaskCollector.collect(
+            root,
+            ReplayConfiguration(enabled = true, maskAllText = false, maskAllImages = false, maskAllInputs = false),
+        )
+        assertThat(viewRects).containsExactlyInAnyOrder(
+            Rect(10, 10, 110, 60),
+            Rect(10, 80, 250, 130),
+        )
+
+        // Same contract in Compose: UNMASK child overflowing a MASK container stays masked.
+        val overflowingComposeChild = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(10f, 150f, 260f, 210f),
+            semantics = SemanticsConfiguration().apply {
+                set(SemanticsProperties.TestTag, ElasticSessionReplay.UNMASK_VIEW_TAG)
+                set(SemanticsProperties.Text, listOf(AnnotatedString("Overflowing Compose secret")))
+            },
+        )
+        val maskedComposeContainer = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(10f, 10f, 110f, 60f),
+            semantics = SemanticsConfiguration().apply {
+                set(SemanticsProperties.TestTag, ElasticSessionReplay.MASK_VIEW_TAG)
+            },
+            children = listOf(overflowingComposeChild),
+        )
+        val composeRoot = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(0f, 0f, 400f, 400f),
+            semantics = SemanticsConfiguration(),
+            children = listOf(maskedComposeContainer),
+        )
+
+        val composeRects = mutableListOf<Rect>()
+        ComposeMaskCollector.walkNode(
+            node = composeRoot,
+            clipRect = Rect(0, 0, 400, 400),
+            rootOriginX = 0,
+            rootOriginY = 0,
+            config = ReplayConfiguration(enabled = true, maskAllText = false, maskAllImages = false, maskAllInputs = false),
+            inheritedTag = ViewMaskCollector.TagOverride.NONE,
+            out = composeRects,
+        )
+        assertThat(composeRects).containsExactlyInAnyOrder(
+            Rect(10, 10, 110, 60),
+            Rect(10, 150, 260, 210),
+        )
+    }
+
+    @Test
+    fun `ComposeMaskCollector expands mask for TextOverflow Visible beyond layout bounds and fails closed without layout result`() {
+        val context = RuntimeEnvironment.getApplication()
+        val fontFamilyResolver = createFontFamilyResolver(context)
+        val secretText = AnnotatedString("SUPER_SECRET_TOKEN_BEYOND_BOX_WIDTH_1234567890")
+        val style = TextStyle.Default
+        val density = Density(1f)
+
+        // Build a real MultiParagraph measured at unconstrained width, constrained into a narrow 40x30 box
+        // (mirrors Compose fixed-width Text(softWrap = false, overflow = TextOverflow.Visible)).
+        val multiParagraph = MultiParagraph(
+            annotatedString = secretText,
+            style = style,
+            constraints = Constraints(maxWidth = Constraints.Infinity),
+            density = density,
+            fontFamilyResolver = fontFamilyResolver,
+            maxLines = 1,
+            overflow = TextOverflow.Visible,
+        )
+        val narrowBoxSize = IntSize(40, 30)
+        val visibleOverflowResult = TextLayoutResult(
+            layoutInput = TextLayoutInput(
+                text = secretText,
+                style = style,
+                placeholders = emptyList(),
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Visible,
+                density = density,
+                layoutDirection = LayoutDirection.Ltr,
+                fontFamilyResolver = fontFamilyResolver,
+                constraints = Constraints.fixed(40, 30),
+            ),
+            multiParagraph = multiParagraph,
+            size = narrowBoxSize,
+        )
+        val clippedResult = TextLayoutResult(
+            layoutInput = visibleOverflowResult.layoutInput.copy(overflow = TextOverflow.Clip),
+            multiParagraph = multiParagraph,
+            size = narrowBoxSize,
+        )
+
+        val visibleOverflowNode = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(10f, 10f, 50f, 40f),
+            semantics = SemanticsConfiguration().apply {
+                set(SemanticsProperties.Text, listOf(secretText))
+                set(
+                    SemanticsActions.GetTextLayoutResult,
+                    AccessibilityAction(null) { list ->
+                        list.add(visibleOverflowResult)
+                        true
+                    },
+                )
+            },
+        )
+        val clippedOverflowNode = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(10f, 80f, 50f, 110f),
+            semantics = SemanticsConfiguration().apply {
+                set(SemanticsProperties.Text, listOf(secretText))
+                set(
+                    SemanticsActions.GetTextLayoutResult,
+                    AccessibilityAction(null) { list ->
+                        list.add(clippedResult)
+                        true
+                    },
+                )
+            },
+        )
+        val root = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(0f, 0f, 400f, 300f),
+            semantics = SemanticsConfiguration(),
+            children = listOf(visibleOverflowNode, clippedOverflowNode),
+        )
+
+        val out = mutableListOf<Rect>()
+        ComposeMaskCollector.walkNode(
+            node = root,
+            clipRect = Rect(0, 0, 400, 300),
+            rootOriginX = 0,
+            rootOriginY = 0,
+            config = ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+            inheritedTag = ViewMaskCollector.TagOverride.NONE,
+            out = out,
+        )
+        assertThat(out).hasSize(2)
+        // Visible-overflow text mask must extend well beyond layout right=50 (or fail closed to clipRect).
+        assertThat(out[0].right).isGreaterThan(50)
+        // Clipped text mask must stay tight to its 40px layout bounds (10..50).
+        assertThat(out[1]).isEqualTo(Rect(10, 80, 50, 110))
+
+        // When GetTextLayoutResult is unavailable on a TextOverflow.Visible modifier, fail closed to Compose surface.
+        val noLayoutVisibleNode = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(10f, 10f, 50f, 40f),
+            semantics = SemanticsConfiguration(),
+            modifiers = listOf(FakeModifierInfo(FakeTextStringSimpleElement(overflow = 3))),
+        )
+        val failClosedRoot = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(0f, 0f, 400f, 300f),
+            semantics = SemanticsConfiguration(),
+            children = listOf(noLayoutVisibleNode),
+        )
+        val failClosedOut = mutableListOf<Rect>()
+        ComposeMaskCollector.walkNode(
+            node = failClosedRoot,
+            clipRect = Rect(0, 0, 400, 300),
+            rootOriginX = 0,
+            rootOriginY = 0,
+            config = ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+            inheritedTag = ViewMaskCollector.TagOverride.NONE,
+            out = failClosedOut,
+        )
+        assertThat(failClosedOut).containsExactly(Rect(0, 0, 400, 300))
     }
 
     private fun layoutView(view: View, left: Int, top: Int, right: Int, bottom: Int) {

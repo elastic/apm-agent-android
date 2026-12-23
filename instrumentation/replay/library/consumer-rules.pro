@@ -25,3 +25,15 @@
     androidx.compose.ui.graphics.painter.Painter painter;
 }
 -keepnames class **PainterElement
+-keepnames class **TextStringSimpleElement
+-keepnames class **TextAnnotatedStringElement
+-keepnames class **SelectableTextAnnotatedStringElement
+-keepclassmembers class **TextStringSimpleElement {
+    int overflow;
+}
+-keepclassmembers class **TextAnnotatedStringElement {
+    int overflow;
+}
+-keepclassmembers class **SelectableTextAnnotatedStringElement {
+    int overflow;
+}

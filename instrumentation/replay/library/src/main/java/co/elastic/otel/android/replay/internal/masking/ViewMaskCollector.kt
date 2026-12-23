@@ -111,12 +111,14 @@ internal object ViewMaskCollector {
         hasActiveLegacyTransform: Boolean,
         out: MutableList<Rect>,
     ) {
-        if (view.visibility != View.VISIBLE || view.alpha <= 0f) {
+        val viewAnimation = view.animation
+        val retainedByLegacyAnimation = hasActiveLegacyAnimation(viewAnimation)
+        if ((view.visibility != View.VISIBLE && !retainedByLegacyAnimation) || view.alpha <= 0f) {
             return
         }
 
         val legacyTransformActive =
-            hasActiveLegacyTransform || hasGeometryAffectingLegacyAnimation(view.animation)
+            hasActiveLegacyTransform || hasGeometryAffectingLegacyAnimation(viewAnimation)
         val allowsUnclippedChildren = view is ViewGroup && !view.clipChildren
         val hasSize = view.width > 0 && view.height > 0
         if (!hasSize && !allowsUnclippedChildren) {
@@ -252,8 +254,7 @@ internal object ViewMaskCollector {
             !matchedUnmaskClass
         ) {
             when {
-                config.maskAllImages &&
-                    (isImageBearingDrawable(view.background) || isImageBearingDrawable(view.foreground)) -> {
+                config.maskAllImages && hasImageBearingDrawable(view) -> {
                     out.add(clippedSelfRect)
                     if (!allowsUnclippedChildren) {
                         return
@@ -669,14 +670,30 @@ internal object ViewMaskCollector {
         }
     }
 
+    private fun hasActiveLegacyAnimation(animation: Animation?): Boolean {
+        return animation != null && (!animation.hasEnded() || animation.fillAfter)
+    }
+
     internal fun hasGeometryAffectingLegacyAnimation(animation: Animation?): Boolean {
-        if (animation == null) {
+        if (!hasActiveLegacyAnimation(animation)) {
             return false
         }
-        if (animation.hasEnded() && !animation.fillAfter) {
-            return false
+        return containsGeometryAnimation(animation!!)
+    }
+
+    private fun hasImageBearingDrawable(view: View): Boolean {
+        if (isImageBearingDrawable(view.background) || isImageBearingDrawable(view.foreground)) {
+            return true
         }
-        return containsGeometryAnimation(animation)
+        if (view is CompoundButton && isImageBearingDrawable(view.buttonDrawable)) {
+            return true
+        }
+        if (view is Switch &&
+            (isImageBearingDrawable(view.thumbDrawable) || isImageBearingDrawable(view.trackDrawable))
+        ) {
+            return true
+        }
+        return false
     }
 
     private fun containsGeometryAnimation(animation: Animation): Boolean {

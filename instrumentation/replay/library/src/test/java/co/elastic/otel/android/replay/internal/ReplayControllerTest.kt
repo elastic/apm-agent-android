@@ -592,6 +592,48 @@ class ReplayControllerTest {
     }
 
     @Test
+    fun `FrameCapturer cancelPendingFrameCallback cancels only stale generations without stranding newer in-flight captures`() {
+        val capturer = FrameCapturer(
+            mainHandler = Handler(Looper.getMainLooper()),
+            workerHandler = Handler(Looper.getMainLooper()),
+            rootWindowProvider = { null },
+            screenNameProvider = { "TestScreen" },
+            onFrameCaptured = { it.bitmap.recycle() },
+        )
+        capturer.start(ReplayConfiguration(enabled = true))
+
+        val pendingField = FrameCapturer::class.java.getDeclaredField("pendingFrameCallback").apply { isAccessible = true }
+        val inFlightField = FrameCapturer::class.java.getDeclaredField("inFlightCaptureId").apply { isAccessible = true }
+        val pendingClass = Class.forName(
+            "co.elastic.otel.android.replay.internal.capture.FrameCapturer\$PendingFrameCallback",
+        )
+        val pendingCtor = pendingClass.getDeclaredConstructor(
+            Long::class.javaPrimitiveType,
+            Long::class.javaPrimitiveType,
+            android.view.Choreographer.FrameCallback::class.java,
+        ).apply { isAccessible = true }
+
+        val inFlightId = inFlightField.get(capturer) as java.util.concurrent.atomic.AtomicLong
+        val newGen = capturer.getCaptureGeneration() + 1L
+        val newCallback = android.view.Choreographer.FrameCallback {}
+        val newPending = pendingCtor.newInstance(newGen, 42L, newCallback)
+        inFlightId.set(42L)
+        pendingField.set(capturer, newPending)
+
+        // A stale cancellation targeting generations < newGen must leave the newer callback and in-flight ID intact.
+        capturer.cancelPendingFrameCallback(invalidatedBeforeGeneration = newGen)
+        assertThat(pendingField.get(capturer)).isSameAs(newPending)
+        assertThat(inFlightId.get()).isEqualTo(42L)
+
+        // A cancellation targeting generations < newGen + 1 must clear both pending callback and its in-flight ID.
+        capturer.cancelPendingFrameCallback(invalidatedBeforeGeneration = newGen + 1L)
+        assertThat(pendingField.get(capturer)).isNull()
+        assertThat(inFlightId.get()).isEqualTo(0L)
+
+        capturer.close()
+    }
+
+    @Test
     fun `WindowWatcher unwatches fallback root view and restores window callback on view detach`() {
         val watcher = co.elastic.otel.android.replay.internal.window.WindowWatcher(
             onDraw = {},

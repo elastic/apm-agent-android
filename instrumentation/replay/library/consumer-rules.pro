@@ -42,3 +42,8 @@
     androidx.compose.ui.text.TextStyle style;
     androidx.compose.ui.text.AnnotatedString text;
 }
+# Keep CompoundButton label getters (e.g. SwitchCompat) inspected via reflection for text masking.
+-keepclassmembers class * extends android.widget.CompoundButton {
+    public java.lang.CharSequence getTextOn();
+    public java.lang.CharSequence getTextOff();
+}

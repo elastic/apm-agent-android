@@ -2185,6 +2185,131 @@ class ViewMaskCollectorTest {
         assertThat(postTransitionMasks).isEmpty()
     }
 
+    @Test
+    fun `masks unlabeled CheckBox and RadioButton with image-bearing buttonDrawable when maskAllImages is enabled`() {
+        val context = RuntimeEnvironment.getApplication()
+        val root = FrameLayout(context)
+        val bmp = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+        val bitmapCheckBox = android.widget.CheckBox(context).apply {
+            text = ""
+            buttonDrawable = android.graphics.drawable.BitmapDrawable(context.resources, bmp)
+        }
+        val bitmapRadioButton = android.widget.RadioButton(context).apply {
+            text = ""
+            buttonDrawable = android.graphics.drawable.BitmapDrawable(context.resources, bmp)
+        }
+        val colorCheckBox = android.widget.CheckBox(context).apply {
+            text = ""
+            buttonDrawable = android.graphics.drawable.ColorDrawable(Color.GRAY)
+        }
+        root.addView(bitmapCheckBox)
+        root.addView(bitmapRadioButton)
+        root.addView(colorCheckBox)
+
+        layoutView(root, 0, 0, 400, 300)
+        layoutView(bitmapCheckBox, 10, 10, 70, 70)
+        layoutView(bitmapRadioButton, 10, 90, 70, 150)
+        layoutView(colorCheckBox, 10, 170, 70, 230)
+
+        val rects = ViewMaskCollector.collect(
+            root,
+            ReplayConfiguration(enabled = true, maskAllText = false, maskAllImages = true, maskAllInputs = false),
+        )
+        assertThat(rects).containsExactlyInAnyOrder(
+            Rect(10, 10, 70, 70),
+            Rect(10, 90, 70, 150),
+        )
+        bmp.recycle()
+    }
+
+    @Test
+    fun `masks rendered INVISIBLE or GONE TextView retained by active fade-out AlphaAnimation`() {
+        val context = RuntimeEnvironment.getApplication()
+        val root = FrameLayout(context).apply {
+            setBackgroundColor(Color.WHITE)
+        }
+        val fadingHiddenText = TextView(context).apply {
+            text = "FADE_OUT_SECRET_33"
+            setTextColor(Color.BLACK)
+            textSize = 20f
+        }
+        root.addView(fadingHiddenText)
+
+        layoutView(root, 0, 0, 400, 200)
+        layoutView(fadingHiddenText, 20, 30, 280, 90)
+
+        // Start a fade-out AlphaAnimation and immediately hide the view (INVISIBLE) before the animation ends.
+        val fadeOut = android.view.animation.AlphaAnimation(1f, 0f).apply {
+            duration = 500L
+            initialize(fadingHiddenText.width, fadingHiddenText.height, root.width, root.height)
+            startTime = 0L
+        }
+        fadingHiddenText.animation = fadeOut
+        fadingHiddenText.visibility = View.INVISIBLE
+
+        // Mid-fade at t=100ms, ViewGroup still draws the INVISIBLE child with its active animation.
+        val transform = android.view.animation.Transformation()
+        assertThat(fadeOut.getTransformation(100L, transform)).isTrue()
+        assertThat(fadeOut.hasEnded()).isFalse()
+
+        val bitmap = Bitmap.createBitmap(400, 200, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
+        val canvas = Canvas(bitmap)
+        canvas.save()
+        canvas.translate(fadingHiddenText.left.toFloat(), fadingHiddenText.top.toFloat())
+        fadingHiddenText.draw(canvas)
+        canvas.restore()
+
+        var preMaskNonWhite = 0
+        for (y in 0 until 200) {
+            for (x in 0 until 400) {
+                if (bitmap.getPixel(x, y) != Color.WHITE) {
+                    preMaskNonWhite++
+                }
+            }
+        }
+        assertThat(preMaskNonWhite).isGreaterThan(0)
+
+        val masks = ViewMaskCollector.collect(
+            root,
+            ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+        )
+        assertThat(masks).containsExactly(Rect(20, 30, 280, 90))
+
+        val maskColor = 0xFF1F2329.toInt()
+        BitmapMasker.applyMasks(bitmap, masks, 400, 200)
+        var leakedPixels = 0
+        for (y in 0 until 200) {
+            for (x in 0 until 400) {
+                val pixel = bitmap.getPixel(x, y)
+                if (pixel != Color.WHITE && pixel != maskColor) {
+                    leakedPixels++
+                }
+            }
+        }
+        assertThat(leakedPixels).isEqualTo(0)
+        bitmap.recycle()
+
+        // Once the fade-out animation ends (fillAfter=false), the hidden view is no longer masked.
+        fadeOut.getTransformation(1_000L, transform)
+        assertThat(fadeOut.hasEnded()).isTrue()
+        assertThat(
+            ViewMaskCollector.collect(
+                root,
+                ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+            ),
+        ).isEmpty()
+    }
+
+    @Test
+    fun `consumer-rules keeps CompoundButton getTextOn and getTextOff getters for minified releases`() {
+        val rulesFile = java.io.File("consumer-rules.pro").takeIf { it.exists() }
+            ?: java.io.File("instrumentation/replay/library/consumer-rules.pro")
+        val content = rulesFile.readText()
+        assertThat(content).contains("extends android.widget.CompoundButton")
+        assertThat(content).contains("getTextOn()")
+        assertThat(content).contains("getTextOff()")
+    }
+
     private fun layoutView(view: View, left: Int, top: Int, right: Int, bottom: Int) {
         view.measure(
             View.MeasureSpec.makeMeasureSpec(right - left, View.MeasureSpec.EXACTLY),

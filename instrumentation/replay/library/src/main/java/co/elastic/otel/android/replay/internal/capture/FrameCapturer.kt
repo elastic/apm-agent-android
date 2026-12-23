@@ -80,7 +80,13 @@ internal class FrameCapturer(
     private var lastFramePixels: IntArray? = null
     private var scratchPixels: IntArray? = null
 
-    private var pendingFrameCallback: Choreographer.FrameCallback? = null
+    private data class PendingFrameCallback(
+        val generation: Long,
+        val captureId: Long,
+        val callback: Choreographer.FrameCallback,
+    )
+
+    private var pendingFrameCallback: PendingFrameCallback? = null
 
     @Volatile
     private var config: ReplayConfiguration = ReplayConfiguration.disabled()
@@ -145,9 +151,9 @@ internal class FrameCapturer(
     }
 
     private fun invalidateInFlightAndDedup() {
-        captureGeneration.incrementAndGet()
+        val newGeneration = captureGeneration.incrementAndGet()
         inFlightCaptureId.set(0L)
-        cancelPendingFrameCallback()
+        cancelPendingFrameCallback(invalidatedBeforeGeneration = newGeneration)
         dirty.set(true)
         synchronized(dedupLock) {
             lastFrameHash = Long.MIN_VALUE
@@ -181,16 +187,19 @@ internal class FrameCapturer(
         invalidateInFlightAndDedup()
     }
 
-    private fun cancelPendingFrameCallback() {
+    internal fun cancelPendingFrameCallback(invalidatedBeforeGeneration: Long) {
         val cancelAction = Runnable {
-            pendingFrameCallback?.let { callback ->
-                try {
-                    Choreographer.getInstance().removeFrameCallback(callback)
-                } catch (_: Throwable) {
-                    // Best-effort cleanup if called without a Looper.
-                }
-                pendingFrameCallback = null
+            val pending = pendingFrameCallback ?: return@Runnable
+            if (pending.generation >= invalidatedBeforeGeneration) {
+                return@Runnable
             }
+            try {
+                Choreographer.getInstance().removeFrameCallback(pending.callback)
+            } catch (_: Throwable) {
+                // Best-effort cleanup if called without a Looper.
+            }
+            pendingFrameCallback = null
+            inFlightCaptureId.compareAndSet(pending.captureId, 0L)
         }
         if (Looper.myLooper() == mainHandler.looper) {
             cancelAction.run()
@@ -274,7 +283,9 @@ internal class FrameCapturer(
         // cannot leak sensitive pixels outside stale mask rectangles.
         val masksBefore = ViewMaskCollector.collect(rootView, activeConfig)
         val frameCallback = Choreographer.FrameCallback {
-            pendingFrameCallback = null
+            if (pendingFrameCallback?.captureId == captureId) {
+                pendingFrameCallback = null
+            }
             if (!mainHandler.post {
                     executeSynchronizedPixelCopy(
                         rootView = rootView,
@@ -291,14 +302,21 @@ internal class FrameCapturer(
                     )
                 }
             ) {
+                rearmDirtyIfValid(generation)
                 inFlightCaptureId.compareAndSet(captureId, 0L)
             }
         }
-        pendingFrameCallback = frameCallback
+        pendingFrameCallback = PendingFrameCallback(
+            generation = generation,
+            captureId = captureId,
+            callback = frameCallback,
+        )
         try {
             Choreographer.getInstance().postFrameCallback(frameCallback)
         } catch (t: Throwable) {
-            pendingFrameCallback = null
+            if (pendingFrameCallback?.captureId == captureId) {
+                pendingFrameCallback = null
+            }
             rearmDirtyIfValid(generation)
             inFlightCaptureId.compareAndSet(captureId, 0L)
             logger.debug("Failed to schedule frame-synced capture", t)

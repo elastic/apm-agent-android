@@ -41,12 +41,17 @@ import android.view.animation.AlphaAnimation
 import android.view.animation.Animation
 import android.view.animation.AnimationSet
 import android.webkit.WebView
+import android.widget.CompoundButton
 import android.widget.EditText
 import android.widget.ImageView
+import android.widget.Switch
 import android.widget.TextView
+import android.widget.ToggleButton
 import co.elastic.otel.android.replay.ElasticSessionReplay
 import co.elastic.otel.android.replay.ReplayConfiguration
 import java.lang.reflect.Field
+import java.lang.reflect.Method
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.ceil
 import kotlin.math.floor
 
@@ -266,7 +271,7 @@ internal object ViewMaskCollector {
                     }
                 }
                 view is TextView -> {
-                    if (config.maskAllText && (!view.text.isNullOrEmpty() || !view.hint.isNullOrEmpty())) {
+                    if (config.maskAllText && hasVisibleTextContent(view)) {
                         out.add(clippedSelfRect)
                         return
                     }
@@ -293,19 +298,12 @@ internal object ViewMaskCollector {
             val scrollY = view.scrollY
             for (i in 0 until childCount) {
                 val child = view.getChildAt(i) ?: continue
-                val childMatrix = Matrix(viewMatrix)
-                childMatrix.preTranslate(
-                    (child.left - scrollX).toFloat(),
-                    (child.top - scrollY).toFloat(),
-                )
-                val localMatrix = child.matrix
-                if (localMatrix != null && !localMatrix.isIdentity) {
-                    childMatrix.preConcat(localMatrix)
-                }
-                walk(
-                    view = child,
-                    viewMatrix = childMatrix,
-                    clipRect = childClip,
+                walkChild(
+                    child = child,
+                    parentMatrix = viewMatrix,
+                    scrollX = scrollX,
+                    scrollY = scrollY,
+                    childClip = childClip,
                     rootOriginX = rootOriginX,
                     rootOriginY = rootOriginY,
                     config = config,
@@ -314,7 +312,146 @@ internal object ViewMaskCollector {
                     out = out,
                 )
             }
+            walkTransitionRetainedChildren(
+                parent = view,
+                parentMatrix = viewMatrix,
+                scrollX = scrollX,
+                scrollY = scrollY,
+                childClip = childClip,
+                rootOriginX = rootOriginX,
+                rootOriginY = rootOriginY,
+                config = config,
+                inheritedTag = effectiveTag,
+                hasActiveLegacyTransform = legacyTransformActive,
+                out = out,
+            )
         }
+    }
+
+    private fun walkChild(
+        child: View,
+        parentMatrix: Matrix,
+        scrollX: Int,
+        scrollY: Int,
+        childClip: Rect,
+        rootOriginX: Int,
+        rootOriginY: Int,
+        config: ReplayConfiguration,
+        inheritedTag: TagOverride,
+        hasActiveLegacyTransform: Boolean,
+        out: MutableList<Rect>,
+    ) {
+        val childMatrix = Matrix(parentMatrix)
+        childMatrix.preTranslate(
+            (child.left - scrollX).toFloat(),
+            (child.top - scrollY).toFloat(),
+        )
+        val localMatrix = child.matrix
+        if (localMatrix != null && !localMatrix.isIdentity) {
+            childMatrix.preConcat(localMatrix)
+        }
+        walk(
+            view = child,
+            viewMatrix = childMatrix,
+            clipRect = childClip,
+            rootOriginX = rootOriginX,
+            rootOriginY = rootOriginY,
+            config = config,
+            inheritedTag = inheritedTag,
+            hasActiveLegacyTransform = hasActiveLegacyTransform,
+            out = out,
+        )
+    }
+
+    private fun walkTransitionRetainedChildren(
+        parent: ViewGroup,
+        parentMatrix: Matrix,
+        scrollX: Int,
+        scrollY: Int,
+        childClip: Rect,
+        rootOriginX: Int,
+        rootOriginY: Int,
+        config: ReplayConfiguration,
+        inheritedTag: TagOverride,
+        hasActiveLegacyTransform: Boolean,
+        out: MutableList<Rect>,
+    ) {
+        val disappearingField = disappearingChildrenField
+        val transitioningField = transitioningViewsField
+        if (disappearingField == null && transitioningField == null) {
+            if (parent.layoutTransition?.isRunning == true && !childClip.isEmpty) {
+                out.add(Rect(childClip))
+            }
+            return
+        }
+        val disappearing = readViewGroupList(parent, disappearingField)
+        val transitioning = readViewGroupList(parent, transitioningField)
+        if (disappearing.isNullOrEmpty() && transitioning.isNullOrEmpty()) {
+            return
+        }
+        val visited = ArrayList<View>((disappearing?.size ?: 0) + (transitioning?.size ?: 0))
+        if (disappearing != null) {
+            for (entry in disappearing) {
+                val child = entry as? View ?: continue
+                if (isAlreadyVisitedOrCurrentChild(parent, child, visited)) {
+                    continue
+                }
+                visited.add(child)
+                walkChild(
+                    child = child,
+                    parentMatrix = parentMatrix,
+                    scrollX = scrollX,
+                    scrollY = scrollY,
+                    childClip = childClip,
+                    rootOriginX = rootOriginX,
+                    rootOriginY = rootOriginY,
+                    config = config,
+                    inheritedTag = inheritedTag,
+                    hasActiveLegacyTransform = hasActiveLegacyTransform,
+                    out = out,
+                )
+            }
+        }
+        if (transitioning != null) {
+            for (entry in transitioning) {
+                val child = entry as? View ?: continue
+                if (isAlreadyVisitedOrCurrentChild(parent, child, visited)) {
+                    continue
+                }
+                visited.add(child)
+                walkChild(
+                    child = child,
+                    parentMatrix = parentMatrix,
+                    scrollX = scrollX,
+                    scrollY = scrollY,
+                    childClip = childClip,
+                    rootOriginX = rootOriginX,
+                    rootOriginY = rootOriginY,
+                    config = config,
+                    inheritedTag = inheritedTag,
+                    hasActiveLegacyTransform = hasActiveLegacyTransform,
+                    out = out,
+                )
+            }
+        }
+    }
+
+    private fun isAlreadyVisitedOrCurrentChild(
+        parent: ViewGroup,
+        candidate: View,
+        visited: List<View>,
+    ): Boolean {
+        for (i in 0 until parent.childCount) {
+            if (parent.getChildAt(i) === candidate) {
+                return true
+            }
+        }
+        for (i in visited.indices) {
+            if (visited[i] === candidate) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun walkViewOverlay(
@@ -408,6 +545,12 @@ internal object ViewMaskCollector {
 
     private val overlayDrawablesField: Field? by lazy { resolveOverlayDrawablesField() }
 
+    private val disappearingChildrenField: Field? by lazy { resolveDisappearingChildrenField() }
+
+    private val transitioningViewsField: Field? by lazy { resolveTransitioningViewsField() }
+
+    private val switchLabelGettersCache = ConcurrentHashMap<Class<*>, Pair<Method?, Method?>>()
+
     @SuppressLint("PrivateApi", "DiscouragedPrivateApi", "SoonBlockedPrivateApi")
     private fun resolveViewOverlayField(): Field? {
         return try {
@@ -434,6 +577,78 @@ internal object ViewMaskCollector {
         } catch (_: Throwable) {
             null
         }
+    }
+
+    @SuppressLint("PrivateApi", "DiscouragedPrivateApi", "SoonBlockedPrivateApi")
+    private fun resolveDisappearingChildrenField(): Field? {
+        return try {
+            ViewGroup::class.java.getDeclaredField("mDisappearingChildren").apply { isAccessible = true }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    @SuppressLint("PrivateApi", "DiscouragedPrivateApi", "SoonBlockedPrivateApi")
+    private fun resolveTransitioningViewsField(): Field? {
+        return try {
+            ViewGroup::class.java.getDeclaredField("mTransitioningViews").apply { isAccessible = true }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun readViewGroupList(viewGroup: ViewGroup, field: Field?): List<*>? {
+        if (field == null) {
+            return null
+        }
+        return try {
+            field.get(viewGroup) as? List<*>
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun hasVisibleTextContent(view: TextView): Boolean {
+        if (!view.text.isNullOrEmpty() || !view.hint.isNullOrEmpty()) {
+            return true
+        }
+        if (view is Switch) {
+            return !view.textOn.isNullOrEmpty() || !view.textOff.isNullOrEmpty()
+        }
+        if (view is ToggleButton) {
+            return !view.textOn.isNullOrEmpty() || !view.textOff.isNullOrEmpty()
+        }
+        if (view is CompoundButton) {
+            val cls = view.javaClass
+            val (textOnGetter, textOffGetter) = switchLabelGettersCache[cls] ?: run {
+                val onMethod = try {
+                    cls.getMethod("getTextOn")
+                } catch (_: Throwable) {
+                    null
+                }
+                val offMethod = try {
+                    cls.getMethod("getTextOff")
+                } catch (_: Throwable) {
+                    null
+                }
+                (onMethod to offMethod).also { switchLabelGettersCache[cls] = it }
+            }
+            val textOn = try {
+                textOnGetter?.invoke(view) as? CharSequence
+            } catch (_: Throwable) {
+                null
+            }
+            if (!textOn.isNullOrEmpty()) {
+                return true
+            }
+            val textOff = try {
+                textOffGetter?.invoke(view) as? CharSequence
+            } catch (_: Throwable) {
+                null
+            }
+            return !textOff.isNullOrEmpty()
+        }
+        return false
     }
 
     private fun readViewOverlay(view: View): ViewOverlay? {

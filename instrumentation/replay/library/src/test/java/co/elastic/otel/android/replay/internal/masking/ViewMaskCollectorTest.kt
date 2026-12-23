@@ -2075,6 +2075,116 @@ class ViewMaskCollectorTest {
         assertThat(alphaMasks).containsExactly(Rect(20, 30, 150, 80))
     }
 
+    @Test
+    fun `masks Switch and SwitchCompat-like textOn and textOff labels even when TextView text and hint are empty`() {
+        val context = RuntimeEnvironment.getApplication()
+        val root = FrameLayout(context)
+        val labeledSwitch = android.widget.Switch(context).apply {
+            text = ""
+            hint = null
+            showText = true
+            textOn = "SECRET_ON"
+            textOff = "SECRET_OFF"
+        }
+        val emptySwitch = android.widget.Switch(context).apply {
+            text = ""
+            hint = null
+            textOn = ""
+            textOff = ""
+        }
+        val customSwitchCompatLike = object : android.widget.CompoundButton(context) {
+            @Suppress("unused")
+            fun getTextOn(): CharSequence = "COMPAT_SECRET"
+
+            @Suppress("unused")
+            fun getTextOff(): CharSequence = ""
+        }.apply {
+            text = ""
+            hint = null
+        }
+        root.addView(labeledSwitch)
+        root.addView(emptySwitch)
+        root.addView(customSwitchCompatLike)
+
+        layoutView(root, 0, 0, 400, 300)
+        layoutView(labeledSwitch, 10, 10, 180, 60)
+        layoutView(emptySwitch, 10, 80, 180, 130)
+        layoutView(customSwitchCompatLike, 10, 150, 180, 200)
+
+        val rects = ViewMaskCollector.collect(
+            root,
+            ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+        )
+        assertThat(rects).containsExactlyInAnyOrder(
+            Rect(10, 10, 180, 60),
+            Rect(10, 150, 180, 200),
+        )
+    }
+
+    @Test
+    fun `masks rendered TextView retained during startViewTransition removal until endViewTransition`() {
+        val context = RuntimeEnvironment.getApplication()
+        val root = FrameLayout(context).apply {
+            setBackgroundColor(Color.WHITE)
+        }
+        val secretText = TextView(context).apply {
+            text = "TRANSITION_SECRET_88"
+            setTextColor(Color.BLACK)
+            textSize = 20f
+        }
+        root.addView(secretText)
+
+        layoutView(root, 0, 0, 400, 200)
+        layoutView(secretText, 20, 30, 280, 90)
+
+        // Remove child while a view transition retains it for drawing (childCount == 0).
+        root.startViewTransition(secretText)
+        root.removeView(secretText)
+        assertThat(root.childCount).isEqualTo(0)
+
+        // Render root onto a bitmap and verify the transition-retained child actually drew pixels.
+        val bitmap = Bitmap.createBitmap(400, 200, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
+        root.draw(Canvas(bitmap))
+        var preMaskNonWhite = 0
+        for (y in 0 until 200) {
+            for (x in 0 until 400) {
+                if (bitmap.getPixel(x, y) != Color.WHITE) {
+                    preMaskNonWhite++
+                }
+            }
+        }
+        assertThat(preMaskNonWhite).isGreaterThan(0)
+
+        // ViewMaskCollector must still mask the transition-retained child.
+        val masks = ViewMaskCollector.collect(
+            root,
+            ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+        )
+        assertThat(masks).containsExactly(Rect(20, 30, 280, 90))
+
+        val maskColor = 0xFF1F2329.toInt()
+        BitmapMasker.applyMasks(bitmap, masks, 400, 200)
+        var leakedPixels = 0
+        for (y in 0 until 200) {
+            for (x in 0 until 400) {
+                val pixel = bitmap.getPixel(x, y)
+                if (pixel != Color.WHITE && pixel != maskColor) {
+                    leakedPixels++
+                }
+            }
+        }
+        assertThat(leakedPixels).isEqualTo(0)
+        bitmap.recycle()
+
+        // Once the transition ends, the removed child is no longer masked.
+        root.endViewTransition(secretText)
+        val postTransitionMasks = ViewMaskCollector.collect(
+            root,
+            ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+        )
+        assertThat(postTransitionMasks).isEmpty()
+    }
+
     private fun layoutView(view: View, left: Int, top: Int, right: Int, bottom: Int) {
         view.measure(
             View.MeasureSpec.makeMeasureSpec(right - left, View.MeasureSpec.EXACTLY),

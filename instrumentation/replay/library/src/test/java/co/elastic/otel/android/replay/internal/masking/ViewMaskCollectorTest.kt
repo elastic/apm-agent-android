@@ -19,6 +19,7 @@
 package co.elastic.otel.android.replay.internal.masking
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.drawable.BitmapDrawable
@@ -33,6 +34,9 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.TextView
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Canvas as ComposeCanvas
+import androidx.compose.ui.graphics.Color as ComposeColor
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.layout.AlignmentLine
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.semantics.AccessibilityAction
@@ -41,15 +45,20 @@ import androidx.compose.ui.semantics.SemanticsConfiguration
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.MultiParagraph
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutInput
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextPainter
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.createFontFamilyResolver
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.sp
 import co.elastic.otel.android.replay.ElasticSessionReplay
 import co.elastic.otel.android.replay.ReplayConfiguration
 import org.assertj.core.api.Assertions.assertThat
@@ -826,6 +835,17 @@ class ViewMaskCollectorTest {
 
     private class FakeTextStringSimpleElement(
         @Suppress("unused") val overflow: Int = 1,
+        @Suppress("unused") val style: TextStyle = TextStyle.Default,
+    )
+
+    private class FakeTextAnnotatedStringElement(
+        @Suppress("unused") val overflow: Int = 1,
+        @Suppress("unused") val style: TextStyle = TextStyle.Default,
+        @Suppress("unused") val text: AnnotatedString = AnnotatedString(""),
+    )
+
+    private class FakeTextStringSimpleElementUnreadable(
+        @Suppress("unused") val overflow: Int = 1,
     )
     private class FakeModifierInfo(private val mod: Any) {
         @Suppress("unused")
@@ -1173,6 +1193,487 @@ class ViewMaskCollectorTest {
             out = failClosedOut,
         )
         assertThat(failClosedOut).containsExactly(Rect(0, 0, 400, 300))
+    }
+
+    @Test
+    fun `ComposeMaskCollector expands mask for TextStyle and SpanStyle shadows on fitting Clip text and fails closed without layout result`() {
+        val context = RuntimeEnvironment.getApplication()
+        val fontFamilyResolver = createFontFamilyResolver(context)
+        val density = Density(1f)
+        val text = AnnotatedString("PIN 4242")
+        val styleShadow = Shadow(
+            color = ComposeColor.Black,
+            offset = Offset(60f, 80f),
+            blurRadius = 6f,
+        )
+        val styleWithShadow = TextStyle(fontSize = 18.sp, shadow = styleShadow)
+        val fittingMultiParagraph = MultiParagraph(
+            annotatedString = text,
+            style = styleWithShadow,
+            constraints = Constraints(maxWidth = 120),
+            density = density,
+            fontFamilyResolver = fontFamilyResolver,
+            maxLines = 1,
+            overflow = TextOverflow.Clip,
+        )
+        val fittingSize = IntSize(120, 30)
+        val fittingStyleShadowResult = TextLayoutResult(
+            layoutInput = TextLayoutInput(
+                text = text,
+                style = styleWithShadow,
+                placeholders = emptyList(),
+                maxLines = 1,
+                softWrap = true,
+                overflow = TextOverflow.Clip,
+                density = density,
+                layoutDirection = LayoutDirection.Ltr,
+                fontFamilyResolver = fontFamilyResolver,
+                constraints = Constraints.fixed(fittingSize.width, fittingSize.height),
+            ),
+            multiParagraph = fittingMultiParagraph,
+            size = fittingSize,
+        )
+        assertThat(fittingStyleShadowResult.hasVisualOverflow).isFalse()
+
+        val spanShadow = Shadow(
+            color = ComposeColor.Red,
+            offset = Offset(-15f, 50f),
+            blurRadius = 4f,
+        )
+        val annotatedWithSpanShadow = buildAnnotatedString {
+            withStyle(SpanStyle(shadow = spanShadow)) {
+                append("SSN 123")
+            }
+        }
+        val spanMultiParagraph = MultiParagraph(
+            annotatedString = annotatedWithSpanShadow,
+            style = TextStyle(fontSize = 18.sp),
+            constraints = Constraints(maxWidth = 100),
+            density = density,
+            fontFamilyResolver = fontFamilyResolver,
+            maxLines = 1,
+            overflow = TextOverflow.Clip,
+        )
+        val spanSize = IntSize(100, 30)
+        val spanShadowResult = TextLayoutResult(
+            layoutInput = TextLayoutInput(
+                text = annotatedWithSpanShadow,
+                style = TextStyle(fontSize = 18.sp),
+                placeholders = emptyList(),
+                maxLines = 1,
+                softWrap = true,
+                overflow = TextOverflow.Clip,
+                density = density,
+                layoutDirection = LayoutDirection.Ltr,
+                fontFamilyResolver = fontFamilyResolver,
+                constraints = Constraints.fixed(spanSize.width, spanSize.height),
+            ),
+            multiParagraph = spanMultiParagraph,
+            size = spanSize,
+        )
+        assertThat(spanShadowResult.hasVisualOverflow).isFalse()
+
+        // Overflowing Clip text is clipped by Compose's canvas, so shadows do not expand past layout bounds.
+        val overflowingText = AnnotatedString("VERY_LONG_OVERFLOWING_SECRET_TEXT_CLIPPED_BY_COMPOSE")
+        val overflowingParagraph = MultiParagraph(
+            annotatedString = overflowingText,
+            style = styleWithShadow,
+            constraints = Constraints(maxWidth = Constraints.Infinity),
+            density = density,
+            fontFamilyResolver = fontFamilyResolver,
+            maxLines = 1,
+            overflow = TextOverflow.Clip,
+        )
+        val clippedShadowResult = TextLayoutResult(
+            layoutInput = TextLayoutInput(
+                text = overflowingText,
+                style = styleWithShadow,
+                placeholders = emptyList(),
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Clip,
+                density = density,
+                layoutDirection = LayoutDirection.Ltr,
+                fontFamilyResolver = fontFamilyResolver,
+                constraints = Constraints.fixed(40, 30),
+            ),
+            multiParagraph = overflowingParagraph,
+            size = IntSize(40, 30),
+        )
+        assertThat(clippedShadowResult.hasVisualOverflow).isTrue()
+
+        val styleShadowNode = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(20f, 10f, 140f, 40f),
+            semantics = SemanticsConfiguration().apply {
+                set(SemanticsProperties.Text, listOf(text))
+                set(
+                    SemanticsActions.GetTextLayoutResult,
+                    AccessibilityAction(null) { list ->
+                        list.add(fittingStyleShadowResult)
+                        true
+                    },
+                )
+            },
+        )
+        val spanShadowNode = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(30f, 150f, 130f, 180f),
+            semantics = SemanticsConfiguration().apply {
+                set(SemanticsProperties.Text, listOf(annotatedWithSpanShadow))
+                set(
+                    SemanticsActions.GetTextLayoutResult,
+                    AccessibilityAction(null) { list ->
+                        list.add(spanShadowResult)
+                        true
+                    },
+                )
+            },
+        )
+        val clippedShadowNode = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(250f, 10f, 290f, 40f),
+            semantics = SemanticsConfiguration().apply {
+                set(SemanticsProperties.Text, listOf(overflowingText))
+                set(
+                    SemanticsActions.GetTextLayoutResult,
+                    AccessibilityAction(null) { list ->
+                        list.add(clippedShadowResult)
+                        true
+                    },
+                )
+            },
+        )
+        val root = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(0f, 0f, 400f, 300f),
+            semantics = SemanticsConfiguration(),
+            children = listOf(styleShadowNode, spanShadowNode, clippedShadowNode),
+        )
+
+        val out = mutableListOf<Rect>()
+        ComposeMaskCollector.walkNode(
+            node = root,
+            clipRect = Rect(0, 0, 400, 300),
+            rootOriginX = 0,
+            rootOriginY = 0,
+            config = ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+            inheritedTag = ViewMaskCollector.TagOverride.NONE,
+            out = out,
+        )
+        assertThat(out).hasSize(3)
+        // TextStyle.shadow (offset=(60,80), blur=6) on (20,10,140,40) expands to at least (20,10,206,126).
+        assertThat(out[0].left).isLessThanOrEqualTo(20)
+        assertThat(out[0].top).isLessThanOrEqualTo(10)
+        assertThat(out[0].right).isGreaterThanOrEqualTo(206)
+        assertThat(out[0].bottom).isGreaterThanOrEqualTo(126)
+        // SpanStyle.shadow (offset=(-15,50), blur=4) on (30,150,130,180) expands to at least (11,150,130,234).
+        assertThat(out[1].left).isLessThanOrEqualTo(11)
+        assertThat(out[1].top).isLessThanOrEqualTo(150)
+        assertThat(out[1].right).isGreaterThanOrEqualTo(130)
+        assertThat(out[1].bottom).isGreaterThanOrEqualTo(234)
+        // Compose clips overflowing Clip text on canvas, so mask stays tight to (250,10,290,40).
+        assertThat(out[2]).isEqualTo(Rect(250, 10, 290, 40))
+
+        // Non-finite shadow offset fails closed to clipRect.
+        val nonFiniteStyle = TextStyle(
+            fontSize = 18.sp,
+            shadow = Shadow(color = ComposeColor.Black, offset = Offset(Float.POSITIVE_INFINITY, 0f)),
+        )
+        val nonFiniteResult = TextLayoutResult(
+            layoutInput = fittingStyleShadowResult.layoutInput.copy(style = nonFiniteStyle),
+            multiParagraph = fittingMultiParagraph,
+            size = fittingSize,
+        )
+        val nonFiniteNode = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(20f, 10f, 140f, 40f),
+            semantics = SemanticsConfiguration().apply {
+                set(SemanticsProperties.Text, listOf(text))
+                set(
+                    SemanticsActions.GetTextLayoutResult,
+                    AccessibilityAction(null) { list ->
+                        list.add(nonFiniteResult)
+                        true
+                    },
+                )
+            },
+        )
+        val nonFiniteOut = mutableListOf<Rect>()
+        ComposeMaskCollector.walkNode(
+            node = FakeComposeNode(
+                bounds = androidx.compose.ui.geometry.Rect(0f, 0f, 400f, 300f),
+                semantics = SemanticsConfiguration(),
+                children = listOf(nonFiniteNode),
+            ),
+            clipRect = Rect(0, 0, 400, 300),
+            rootOriginX = 0,
+            rootOriginY = 0,
+            config = ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+            inheritedTag = ViewMaskCollector.TagOverride.NONE,
+            out = nonFiniteOut,
+        )
+        assertThat(nonFiniteOut).containsExactly(Rect(0, 0, 400, 300))
+
+        // Fallbacks when GetTextLayoutResult is unavailable (e.g. clearAndSetSemantics):
+        // (1) TextStringSimpleElement with active TextStyle.shadow -> fail closed to clipRect.
+        val clearedStyleShadowNode = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(20f, 10f, 140f, 40f),
+            semantics = SemanticsConfiguration().apply { isClearingSemantics = true },
+            modifiers = listOf(FakeModifierInfo(FakeTextStringSimpleElement(overflow = 1, style = styleWithShadow))),
+        )
+        val clearedStyleOut = mutableListOf<Rect>()
+        ComposeMaskCollector.walkNode(
+            node = FakeComposeNode(
+                bounds = androidx.compose.ui.geometry.Rect(0f, 0f, 400f, 300f),
+                semantics = SemanticsConfiguration(),
+                children = listOf(clearedStyleShadowNode),
+            ),
+            clipRect = Rect(0, 0, 400, 300),
+            rootOriginX = 0,
+            rootOriginY = 0,
+            config = ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+            inheritedTag = ViewMaskCollector.TagOverride.NONE,
+            out = clearedStyleOut,
+        )
+        assertThat(clearedStyleOut).containsExactly(Rect(0, 0, 400, 300))
+
+        // (2) TextAnnotatedStringElement with active SpanStyle.shadow -> fail closed to clipRect.
+        val clearedSpanShadowNode = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(20f, 10f, 140f, 40f),
+            semantics = SemanticsConfiguration().apply { isClearingSemantics = true },
+            modifiers = listOf(
+                FakeModifierInfo(
+                    FakeTextAnnotatedStringElement(
+                        overflow = 1,
+                        style = TextStyle.Default,
+                        text = annotatedWithSpanShadow,
+                    ),
+                ),
+            ),
+        )
+        val clearedSpanOut = mutableListOf<Rect>()
+        ComposeMaskCollector.walkNode(
+            node = FakeComposeNode(
+                bounds = androidx.compose.ui.geometry.Rect(0f, 0f, 400f, 300f),
+                semantics = SemanticsConfiguration(),
+                children = listOf(clearedSpanShadowNode),
+            ),
+            clipRect = Rect(0, 0, 400, 300),
+            rootOriginX = 0,
+            rootOriginY = 0,
+            config = ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+            inheritedTag = ViewMaskCollector.TagOverride.NONE,
+            out = clearedSpanOut,
+        )
+        assertThat(clearedSpanOut).containsExactly(Rect(0, 0, 400, 300))
+
+        // (3) Text modifier whose style field cannot be reflected -> fail closed to clipRect.
+        val unreadableStyleNode = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(20f, 10f, 140f, 40f),
+            semantics = SemanticsConfiguration(),
+            modifiers = listOf(FakeModifierInfo(FakeTextStringSimpleElementUnreadable(overflow = 1))),
+        )
+        val unreadableOut = mutableListOf<Rect>()
+        ComposeMaskCollector.walkNode(
+            node = FakeComposeNode(
+                bounds = androidx.compose.ui.geometry.Rect(0f, 0f, 400f, 300f),
+                semantics = SemanticsConfiguration(),
+                children = listOf(unreadableStyleNode),
+            ),
+            clipRect = Rect(0, 0, 400, 300),
+            rootOriginX = 0,
+            rootOriginY = 0,
+            config = ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+            inheritedTag = ViewMaskCollector.TagOverride.NONE,
+            out = unreadableOut,
+        )
+        assertThat(unreadableOut).containsExactly(Rect(0, 0, 400, 300))
+    }
+
+    @Test
+    fun `rendered regression - Compose TextStyle and SpanStyle shadows do not leak pixels outside mask`() {
+        val context = RuntimeEnvironment.getApplication()
+        val fontFamilyResolver = createFontFamilyResolver(context)
+        val density = Density(1f)
+        val surfaceWidth = 400
+        val surfaceHeight = 260
+        val maskColor = 0xFF1F2329.toInt()
+
+        val styleShadow = Shadow(
+            color = ComposeColor(0xFFFF0000),
+            offset = Offset(45f, 80f),
+            blurRadius = 16f,
+        )
+        val textStyle = TextStyle(
+            color = ComposeColor.Black,
+            fontSize = 24.sp,
+            shadow = styleShadow,
+        )
+        val secretText = AnnotatedString("SECRET 9876")
+        val multiParagraph = MultiParagraph(
+            annotatedString = secretText,
+            style = textStyle,
+            constraints = Constraints(maxWidth = 220),
+            density = density,
+            fontFamilyResolver = fontFamilyResolver,
+            maxLines = 1,
+            overflow = TextOverflow.Clip,
+        )
+        val layoutW = kotlin.math.ceil(multiParagraph.width).toInt().coerceAtLeast(1)
+        val layoutH = kotlin.math.ceil(multiParagraph.height).toInt().coerceAtLeast(1)
+        val textLayoutResult = TextLayoutResult(
+            layoutInput = TextLayoutInput(
+                text = secretText,
+                style = textStyle,
+                placeholders = emptyList(),
+                maxLines = 1,
+                softWrap = true,
+                overflow = TextOverflow.Clip,
+                density = density,
+                layoutDirection = LayoutDirection.Ltr,
+                fontFamilyResolver = fontFamilyResolver,
+                constraints = Constraints(maxWidth = layoutW, maxHeight = layoutH),
+            ),
+            multiParagraph = multiParagraph,
+            size = IntSize(layoutW, layoutH),
+        )
+        assertThat(textLayoutResult.hasVisualOverflow).isFalse()
+
+        val spanShadow = Shadow(
+            color = ComposeColor(0xFF0000FF),
+            offset = Offset(-20f, 60f),
+            blurRadius = 12f,
+        )
+        val spanSecretText = buildAnnotatedString {
+            withStyle(SpanStyle(color = ComposeColor.Black, shadow = spanShadow)) {
+                append("SPAN 555")
+            }
+        }
+        val spanParagraph = MultiParagraph(
+            annotatedString = spanSecretText,
+            style = TextStyle(fontSize = 22.sp),
+            constraints = Constraints(maxWidth = 180),
+            density = density,
+            fontFamilyResolver = fontFamilyResolver,
+            maxLines = 1,
+            overflow = TextOverflow.Clip,
+        )
+        val spanW = kotlin.math.ceil(spanParagraph.width).toInt().coerceAtLeast(1)
+        val spanH = kotlin.math.ceil(spanParagraph.height).toInt().coerceAtLeast(1)
+        val spanLayoutResult = TextLayoutResult(
+            layoutInput = TextLayoutInput(
+                text = spanSecretText,
+                style = TextStyle(fontSize = 22.sp),
+                placeholders = emptyList(),
+                maxLines = 1,
+                softWrap = true,
+                overflow = TextOverflow.Clip,
+                density = density,
+                layoutDirection = LayoutDirection.Ltr,
+                fontFamilyResolver = fontFamilyResolver,
+                constraints = Constraints(maxWidth = spanW, maxHeight = spanH),
+            ),
+            multiParagraph = spanParagraph,
+            size = IntSize(spanW, spanH),
+        )
+        assertThat(spanLayoutResult.hasVisualOverflow).isFalse()
+
+        val originX = 20
+        val originY = 20
+        val layoutRect = Rect(originX, originY, originX + layoutW, originY + layoutH)
+        val spanOriginX = 240
+        val spanOriginY = 20
+        val spanLayoutRect = Rect(spanOriginX, spanOriginY, spanOriginX + spanW, spanOriginY + spanH)
+
+        // Render both Compose texts (with their offset shadows) onto a white bitmap.
+        val bitmap = Bitmap.createBitmap(surfaceWidth, surfaceHeight, Bitmap.Config.ARGB_8888)
+        bitmap.eraseColor(Color.WHITE)
+        val androidCanvas = Canvas(bitmap)
+        androidCanvas.save()
+        androidCanvas.translate(originX.toFloat(), originY.toFloat())
+        TextPainter.paint(ComposeCanvas(androidCanvas), textLayoutResult)
+        androidCanvas.restore()
+        androidCanvas.save()
+        androidCanvas.translate(spanOriginX.toFloat(), spanOriginY.toFloat())
+        TextPainter.paint(ComposeCanvas(androidCanvas), spanLayoutResult)
+        androidCanvas.restore()
+
+        // Sanity check: shadow pixels genuinely paint outside both layout bounds before masking.
+        var preMaskShadowPixelsOutsideLayout = 0
+        for (y in 0 until surfaceHeight) {
+            for (x in 0 until surfaceWidth) {
+                if (!layoutRect.contains(x, y) &&
+                    !spanLayoutRect.contains(x, y) &&
+                    bitmap.getPixel(x, y) != Color.WHITE
+                ) {
+                    preMaskShadowPixelsOutsideLayout++
+                }
+            }
+        }
+        assertThat(preMaskShadowPixelsOutsideLayout).isGreaterThan(0)
+
+        // Collect mask rectangles via ComposeMaskCollector and apply BitmapMasker.
+        val textNode = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(
+                layoutRect.left.toFloat(),
+                layoutRect.top.toFloat(),
+                layoutRect.right.toFloat(),
+                layoutRect.bottom.toFloat(),
+            ),
+            semantics = SemanticsConfiguration().apply {
+                set(SemanticsProperties.Text, listOf(secretText))
+                set(
+                    SemanticsActions.GetTextLayoutResult,
+                    AccessibilityAction(null) { list ->
+                        list.add(textLayoutResult)
+                        true
+                    },
+                )
+            },
+        )
+        val spanNode = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(
+                spanLayoutRect.left.toFloat(),
+                spanLayoutRect.top.toFloat(),
+                spanLayoutRect.right.toFloat(),
+                spanLayoutRect.bottom.toFloat(),
+            ),
+            semantics = SemanticsConfiguration().apply {
+                set(SemanticsProperties.Text, listOf(spanSecretText))
+                set(
+                    SemanticsActions.GetTextLayoutResult,
+                    AccessibilityAction(null) { list ->
+                        list.add(spanLayoutResult)
+                        true
+                    },
+                )
+            },
+        )
+        val masks = mutableListOf<Rect>()
+        ComposeMaskCollector.walkNode(
+            node = FakeComposeNode(
+                bounds = androidx.compose.ui.geometry.Rect(0f, 0f, surfaceWidth.toFloat(), surfaceHeight.toFloat()),
+                semantics = SemanticsConfiguration(),
+                children = listOf(textNode, spanNode),
+            ),
+            clipRect = Rect(0, 0, surfaceWidth, surfaceHeight),
+            rootOriginX = 0,
+            rootOriginY = 0,
+            config = ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+            inheritedTag = ViewMaskCollector.TagOverride.NONE,
+            out = masks,
+        )
+        BitmapMasker.applyMasks(bitmap, masks, surfaceWidth, surfaceHeight)
+
+        // Verify zero text or shadow pixels leak anywhere outside the mask, while unrelated background stays unmasked.
+        var leakedPixels = 0
+        for (y in 0 until surfaceHeight) {
+            for (x in 0 until surfaceWidth) {
+                val pixel = bitmap.getPixel(x, y)
+                if (pixel != Color.WHITE && pixel != maskColor) {
+                    leakedPixels++
+                }
+            }
+        }
+        assertThat(leakedPixels).isEqualTo(0)
+        assertThat(bitmap.getPixel(surfaceWidth - 10, surfaceHeight - 10)).isEqualTo(Color.WHITE)
+        bitmap.recycle()
     }
 
     private fun layoutView(view: View, left: Int, top: Int, right: Int, bottom: Int) {

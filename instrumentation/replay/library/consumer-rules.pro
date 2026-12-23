@@ -30,10 +30,15 @@
 -keepnames class **SelectableTextAnnotatedStringElement
 -keepclassmembers class **TextStringSimpleElement {
     int overflow;
+    androidx.compose.ui.text.TextStyle style;
 }
 -keepclassmembers class **TextAnnotatedStringElement {
     int overflow;
+    androidx.compose.ui.text.TextStyle style;
+    androidx.compose.ui.text.AnnotatedString text;
 }
 -keepclassmembers class **SelectableTextAnnotatedStringElement {
     int overflow;
+    androidx.compose.ui.text.TextStyle style;
+    androidx.compose.ui.text.AnnotatedString text;
 }

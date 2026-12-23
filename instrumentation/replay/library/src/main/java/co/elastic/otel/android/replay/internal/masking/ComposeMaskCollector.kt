@@ -21,6 +21,7 @@ package co.elastic.otel.android.replay.internal.masking
 import android.graphics.Rect
 import android.view.View
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.LayoutInfo
 import androidx.compose.ui.layout.ModifierInfo
@@ -29,7 +30,9 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsConfiguration
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import co.elastic.otel.android.replay.ElasticSessionReplay
 import co.elastic.otel.android.replay.ReplayConfiguration
@@ -128,15 +131,11 @@ internal object ComposeMaskCollector {
         // Continue traversing children when MASK is active because Compose containers do not clip
         // overflowing descendants by default.
         if (nodeTag == ViewMaskCollector.TagOverride.MASK || isPasswordSemantics(semantics)) {
-            val maskRect = expandForVisibleTextOverflow(
+            val maskRect = expandForTextPaintBounds(
                 baseRect = visibleRect,
                 coords = coords,
                 semantics = semantics,
-                modifierFlags = if (config.maskAllText || nodeTag == ViewMaskCollector.TagOverride.MASK) {
-                    inspectModifiers(node, layoutInfo)
-                } else {
-                    null
-                },
+                modifierFlags = inspectModifiers(node, layoutInfo),
                 clipRect = clipRect,
                 rootOriginX = rootOriginX,
                 rootOriginY = rootOriginY,
@@ -175,7 +174,7 @@ internal object ComposeMaskCollector {
         }
 
         if (shouldMask) {
-            val maskRect = expandForVisibleTextOverflow(
+            val maskRect = expandForTextPaintBounds(
                 baseRect = visibleRect,
                 coords = coords,
                 semantics = semantics,
@@ -288,12 +287,13 @@ internal object ComposeMaskCollector {
     }
 
     /**
-     * Expands a masked Compose text node's rectangle when `overflow = TextOverflow.Visible` allows
-     * glyphs to paint outside [LayoutCoordinates.boundsInWindow]. Uses [SemanticsActions.GetTextLayoutResult]
-     * to compute exact painted line extents, or falls back to [clipRect] (fail-closed) if visible
-     * overflow is present and exact painted extents cannot be determined.
+     * Expands a masked Compose text node's rectangle when painted glyphs or text shadows can extend
+     * outside [LayoutCoordinates.boundsInWindow]. Uses [SemanticsActions.GetTextLayoutResult] to
+     * compute exact painted extents (visible-overflow line bounds and active `TextStyle`/`SpanStyle`
+     * shadows when Compose does not clip the canvas), or falls back to [clipRect] (fail-closed) if
+     * visible overflow or text shadows are present and exact extents cannot be determined.
      */
-    private fun expandForVisibleTextOverflow(
+    private fun expandForTextPaintBounds(
         baseRect: Rect?,
         coords: LayoutCoordinates?,
         semantics: SemanticsConfiguration?,
@@ -326,30 +326,73 @@ internal object ComposeMaskCollector {
         if (fetchedLayout) {
             var expanded: Rect? = baseRect?.let { Rect(it) }
             for (result in layoutResults) {
-                if (result.layoutInput.overflow != TextOverflow.Visible) {
+                val isVisibleOverflow = result.layoutInput.overflow == TextOverflow.Visible
+                val composeClipsCanvas = result.hasVisualOverflow && !isVisibleOverflow
+                val activeShadows = collectActiveShadows(result)
+                if (!isVisibleOverflow && (composeClipsCanvas || activeShadows.isEmpty())) {
                     continue
                 }
                 if (!result.hasVisualOverflow && result.lineCount == 0) {
                     continue
                 }
+
                 val layoutWidth = result.size.width.toFloat()
                 val layoutHeight = result.size.height.toFloat()
                 var minLeft = 0f
                 var minTop = 0f
                 var maxRight = layoutWidth
                 var maxBottom = layoutHeight
-                for (line in 0 until result.lineCount) {
-                    minLeft = min(minLeft, result.getLineLeft(line))
-                    minTop = min(minTop, result.getLineTop(line))
-                    maxRight = max(maxRight, result.getLineRight(line))
-                    maxBottom = max(maxBottom, result.getLineBottom(line))
+
+                if (isVisibleOverflow) {
+                    for (line in 0 until result.lineCount) {
+                        minLeft = min(minLeft, result.getLineLeft(line))
+                        minTop = min(minTop, result.getLineTop(line))
+                        maxRight = max(maxRight, result.getLineRight(line))
+                        maxBottom = max(maxBottom, result.getLineBottom(line))
+                    }
+                    val widthExtentMissing =
+                        result.didOverflowWidth && maxRight <= layoutWidth && minLeft >= 0f
+                    val heightExtentMissing =
+                        result.didOverflowHeight && maxBottom <= layoutHeight && minTop >= 0f
+                    if (widthExtentMissing || heightExtentMissing || coords == null) {
+                        return Rect(clipRect)
+                    }
                 }
-                val widthExtentMissing = result.didOverflowWidth && maxRight <= layoutWidth && minLeft >= 0f
-                val heightExtentMissing = result.didOverflowHeight && maxBottom <= layoutHeight && minTop >= 0f
-                if (widthExtentMissing || heightExtentMissing || coords == null) {
+
+                val textLeft = minLeft
+                val textTop = minTop
+                val textRight = maxRight
+                val textBottom = maxBottom
+
+                if (!composeClipsCanvas && activeShadows.isNotEmpty()) {
+                    if (coords == null) {
+                        return Rect(clipRect)
+                    }
+                    for (shadow in activeShadows) {
+                        val dx = shadow.offset.x
+                        val dy = shadow.offset.y
+                        val blur = shadow.blurRadius
+                        if (!dx.isFinite() || !dy.isFinite() || !blur.isFinite()) {
+                            return Rect(clipRect)
+                        }
+                        val pad = max(0f, blur)
+                        minLeft = min(minLeft, textLeft + dx - pad)
+                        minTop = min(minTop, textTop + dy - pad)
+                        maxRight = max(maxRight, textRight + dx + pad)
+                        maxBottom = max(maxBottom, textBottom + dy + pad)
+                    }
+                }
+
+                if (!minLeft.isFinite() || !minTop.isFinite() ||
+                    !maxRight.isFinite() || !maxBottom.isFinite()
+                ) {
                     return Rect(clipRect)
                 }
+
                 if (minLeft < 0f || minTop < 0f || maxRight > layoutWidth || maxBottom > layoutHeight) {
+                    if (coords == null) {
+                        return Rect(clipRect)
+                    }
                     val paintedRect = mapLocalBoxToRoot(
                         coords = coords,
                         left = minLeft,
@@ -374,13 +417,51 @@ internal object ComposeMaskCollector {
             return expanded
         }
 
-        // No TextLayoutResult available: fail closed to the Compose surface if modifier declares
-        // TextOverflow.Visible (or when overflow could not be inspected).
-        if (modifierFlags?.hasVisibleTextOverflow == true) {
+        // No TextLayoutResult available: fail closed to the Compose surface if the text modifier
+        // or semantics declare visible overflow or an active shadow (or if reflection fails).
+        if (modifierFlags?.hasVisibleTextOverflow == true ||
+            modifierFlags?.hasTextShadow == true ||
+            semanticsHasActiveShadow(semantics)
+        ) {
             return Rect(clipRect)
         }
         return baseRect
     }
+
+    private fun collectActiveShadows(result: TextLayoutResult): List<Shadow> {
+        val shadows = ArrayList<Shadow>(1)
+        val styleShadow = result.layoutInput.style.shadow
+        if (styleShadow.isActiveShadow()) {
+            shadows.add(styleShadow!!)
+        }
+        for (range in result.layoutInput.text.spanStyles) {
+            val spanShadow = range.item.shadow
+            if (spanShadow.isActiveShadow()) {
+                shadows.add(spanShadow!!)
+            }
+        }
+        return shadows
+    }
+
+    private fun semanticsHasActiveShadow(semantics: SemanticsConfiguration?): Boolean {
+        if (semantics == null) {
+            return false
+        }
+        val textList = semantics.getOrNull(SemanticsProperties.Text)
+        if (textList != null && textList.any { it.hasActiveShadow() }) {
+            return true
+        }
+        if (semantics.getOrNull(SemanticsProperties.EditableText)?.hasActiveShadow() == true) {
+            return true
+        }
+        return semantics.getOrNull(SemanticsProperties.InputText)?.hasActiveShadow() == true
+    }
+
+    private fun AnnotatedString.hasActiveShadow(): Boolean =
+        spanStyles.any { it.item.shadow.isActiveShadow() }
+
+    private fun Shadow?.isActiveShadow(): Boolean =
+        this != null && this != Shadow.None && color.alpha > 0f
 
     private fun mapLocalBoxToRoot(
         coords: LayoutCoordinates,
@@ -400,6 +481,11 @@ internal object ComposeMaskCollector {
             val winTop = min(min(c1.y, c2.y), min(c3.y, c4.y))
             val winRight = max(max(c1.x, c2.x), max(c3.x, c4.x))
             val winBottom = max(max(c1.y, c2.y), max(c3.y, c4.y))
+            if (!winLeft.isFinite() || !winTop.isFinite() ||
+                !winRight.isFinite() || !winBottom.isFinite()
+            ) {
+                return null
+            }
             Rect(
                 floor(winLeft - rootOriginX).toInt(),
                 floor(winTop - rootOriginY).toInt(),
@@ -461,6 +547,7 @@ internal object ComposeMaskCollector {
         val hasImagePainter: Boolean = false,
         val hasTextModifier: Boolean = false,
         val hasVisibleTextOverflow: Boolean = false,
+        val hasTextShadow: Boolean = false,
     )
 
     private fun inspectModifiers(node: Any, layoutInfo: LayoutInfo?): ModifierMaskFlags {
@@ -473,6 +560,7 @@ internal object ComposeMaskCollector {
         var hasImagePainter = false
         var hasTextModifier = false
         var hasVisibleTextOverflow = false
+        var hasTextShadow = false
         for (info in modifiers) {
             if (info == null) {
                 continue
@@ -489,16 +577,18 @@ internal object ComposeMaskCollector {
             if (name.contains("PainterElement")) {
                 hasImagePainter = true
             }
-            if (name.contains("TextStringSimpleElement") ||
-                name.contains("TextAnnotatedStringElement") ||
+            val isAnnotatedText = name.contains("TextAnnotatedStringElement") ||
                 name.contains("SelectableTextAnnotatedStringElement")
-            ) {
+            if (isAnnotatedText || name.contains("TextStringSimpleElement")) {
                 hasTextModifier = true
                 if (isTextModifierOverflowVisible(modifier)) {
                     hasVisibleTextOverflow = true
                 }
+                if (hasTextModifierShadowOrUnreadable(modifier, isAnnotated = isAnnotatedText)) {
+                    hasTextShadow = true
+                }
             }
-            if (hasImagePainter && hasTextModifier && hasVisibleTextOverflow) {
+            if (hasImagePainter && hasTextModifier && hasVisibleTextOverflow && hasTextShadow) {
                 break
             }
         }
@@ -506,19 +596,43 @@ internal object ComposeMaskCollector {
             hasImagePainter = hasImagePainter,
             hasTextModifier = hasTextModifier,
             hasVisibleTextOverflow = hasVisibleTextOverflow,
+            hasTextShadow = hasTextShadow,
         )
     }
 
     private fun isTextModifierOverflowVisible(modifier: Any): Boolean {
         return try {
-            val field = findField(modifier.javaClass, "overflow") ?: return false
+            val field = findField(modifier.javaClass, "overflow") ?: return true
             when (val value = field.get(modifier)) {
                 is Int -> value == TEXT_OVERFLOW_VISIBLE_VALUE
                 is TextOverflow -> value == TextOverflow.Visible
-                else -> false
+                else -> true
             }
         } catch (_: Throwable) {
+            true
+        }
+    }
+
+    private fun hasTextModifierShadowOrUnreadable(
+        modifier: Any,
+        isAnnotated: Boolean,
+    ): Boolean {
+        return try {
+            val styleField = findField(modifier.javaClass, "style") ?: return true
+            val style = styleField.get(modifier) as? TextStyle ?: return true
+            if (style.shadow.isActiveShadow()) {
+                return true
+            }
+            if (isAnnotated) {
+                val textField = findField(modifier.javaClass, "text") ?: return true
+                val annotated = textField.get(modifier) as? AnnotatedString ?: return true
+                if (annotated.hasActiveShadow()) {
+                    return true
+                }
+            }
             false
+        } catch (_: Throwable) {
+            true
         }
     }
 

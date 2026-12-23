@@ -1273,7 +1273,9 @@ class ViewMaskCollectorTest {
         )
         assertThat(spanShadowResult.hasVisualOverflow).isFalse()
 
-        // Overflowing Clip text is clipped by Compose's canvas, so shadows do not expand past layout bounds.
+        // Active shadows always expand past layout bounds even when result.hasVisualOverflow is true
+        // on Clip overflow, because ParagraphLayoutCache can report false-positive didOverflowWidth
+        // for fitting Text(String) whose draw() does not clip the canvas.
         val overflowingText = AnnotatedString("VERY_LONG_OVERFLOWING_SECRET_TEXT_CLIPPED_BY_COMPOSE")
         val overflowingParagraph = MultiParagraph(
             annotatedString = overflowingText,
@@ -1368,8 +1370,11 @@ class ViewMaskCollectorTest {
         assertThat(out[1].top).isLessThanOrEqualTo(150)
         assertThat(out[1].right).isGreaterThanOrEqualTo(130)
         assertThat(out[1].bottom).isGreaterThanOrEqualTo(234)
-        // Compose clips overflowing Clip text on canvas, so mask stays tight to (250,10,290,40).
-        assertThat(out[2]).isEqualTo(Rect(250, 10, 290, 40))
+        // Active shadow on (250,10,290,40) with offset=(60,80), blur=6 expands to at least (250,10,356,126).
+        assertThat(out[2].left).isLessThanOrEqualTo(250)
+        assertThat(out[2].top).isLessThanOrEqualTo(10)
+        assertThat(out[2].right).isGreaterThanOrEqualTo(356)
+        assertThat(out[2].bottom).isGreaterThanOrEqualTo(126)
 
         // Non-finite shadow offset fails closed to clipRect.
         val nonFiniteStyle = TextStyle(
@@ -1484,6 +1489,90 @@ class ViewMaskCollectorTest {
             out = unreadableOut,
         )
         assertThat(unreadableOut).containsExactly(Rect(0, 0, 400, 300))
+    }
+
+    @Test
+    fun `ComposeMaskCollector expands mask for TextStyle shadow when ParagraphLayoutCache reports false-positive didOverflowWidth`() {
+        val context = RuntimeEnvironment.getApplication()
+        val fontFamilyResolver = createFontFamilyResolver(context)
+        val density = Density(1f)
+        val text = AnnotatedString("SHADOW_SECRET_4242")
+        val styleShadow = Shadow(
+            color = ComposeColor.Black,
+            offset = Offset(60f, 80f),
+            blurRadius = 6f,
+        )
+        val styleWithShadow = TextStyle(fontSize = 18.sp, shadow = styleShadow)
+
+        // Reproduce ParagraphLayoutCache.slowCreateTextLayoutResultOrNull():
+        // MultiParagraph is built with the wider parent constraints (maxWidth = 1000) while
+        // TextLayoutResult.size holds the narrower intrinsic layout size (140x30), making
+        // multiParagraph.width (1000) > size.width (140) -> false-positive didOverflowWidth/hasVisualOverflow.
+        val wideConstraints = Constraints(maxWidth = 1000)
+        val wideMultiParagraph = MultiParagraph(
+            annotatedString = text,
+            style = styleWithShadow,
+            constraints = wideConstraints,
+            density = density,
+            fontFamilyResolver = fontFamilyResolver,
+            maxLines = 1,
+            overflow = TextOverflow.Clip,
+        )
+        val narrowerLayoutSize = IntSize(140, 30)
+        val syntheticResult = TextLayoutResult(
+            layoutInput = TextLayoutInput(
+                text = text,
+                style = styleWithShadow,
+                placeholders = emptyList(),
+                maxLines = 1,
+                softWrap = true,
+                overflow = TextOverflow.Clip,
+                density = density,
+                layoutDirection = LayoutDirection.Ltr,
+                fontFamilyResolver = fontFamilyResolver,
+                constraints = wideConstraints,
+            ),
+            multiParagraph = wideMultiParagraph,
+            size = narrowerLayoutSize,
+        )
+        assertThat(syntheticResult.didOverflowWidth).isTrue()
+        assertThat(syntheticResult.hasVisualOverflow).isTrue()
+
+        val node = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(20f, 10f, 160f, 40f),
+            semantics = SemanticsConfiguration().apply {
+                set(SemanticsProperties.Text, listOf(text))
+                set(
+                    SemanticsActions.GetTextLayoutResult,
+                    AccessibilityAction(null) { list ->
+                        list.add(syntheticResult)
+                        true
+                    },
+                )
+            },
+        )
+        val root = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(0f, 0f, 400f, 300f),
+            semantics = SemanticsConfiguration(),
+            children = listOf(node),
+        )
+
+        val out = mutableListOf<Rect>()
+        ComposeMaskCollector.walkNode(
+            node = root,
+            clipRect = Rect(0, 0, 400, 300),
+            rootOriginX = 0,
+            rootOriginY = 0,
+            config = ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+            inheritedTag = ViewMaskCollector.TagOverride.NONE,
+            out = out,
+        )
+        assertThat(out).hasSize(1)
+        // Shadow offset=(60,80), blur=6 on (20,10,160,40) expands to at least (20,10,226,126).
+        assertThat(out[0].left).isLessThanOrEqualTo(20)
+        assertThat(out[0].top).isLessThanOrEqualTo(10)
+        assertThat(out[0].right).isGreaterThanOrEqualTo(226)
+        assertThat(out[0].bottom).isGreaterThanOrEqualTo(126)
     }
 
     @Test

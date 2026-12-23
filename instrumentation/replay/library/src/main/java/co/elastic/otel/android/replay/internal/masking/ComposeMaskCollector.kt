@@ -327,9 +327,8 @@ internal object ComposeMaskCollector {
             var expanded: Rect? = baseRect?.let { Rect(it) }
             for (result in layoutResults) {
                 val isVisibleOverflow = result.layoutInput.overflow == TextOverflow.Visible
-                val composeClipsCanvas = result.hasVisualOverflow && !isVisibleOverflow
                 val activeShadows = collectActiveShadows(result)
-                if (!isVisibleOverflow && (composeClipsCanvas || activeShadows.isEmpty())) {
+                if (!isVisibleOverflow && activeShadows.isEmpty()) {
                     continue
                 }
                 if (!result.hasVisualOverflow && result.lineCount == 0) {
@@ -364,7 +363,11 @@ internal object ComposeMaskCollector {
                 val textRight = maxRight
                 val textBottom = maxBottom
 
-                if (!composeClipsCanvas && activeShadows.isNotEmpty()) {
+                // Always expand for active shadows regardless of result.hasVisualOverflow/overflow:
+                // ParagraphLayoutCache.slowCreateTextLayoutResultOrNull() lays out its synthetic
+                // MultiParagraph with wider constraints than layoutSize, causing false-positive
+                // didOverflowWidth on fitting Text(String) whose draw() does not clip the canvas.
+                if (activeShadows.isNotEmpty()) {
                     if (coords == null) {
                         return Rect(clipRect)
                     }

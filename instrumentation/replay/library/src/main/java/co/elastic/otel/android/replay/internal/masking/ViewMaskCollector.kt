@@ -29,6 +29,8 @@ import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.NinePatchDrawable
 import android.graphics.drawable.PictureDrawable
 import android.text.InputType
+import android.text.Spanned
+import android.text.style.DynamicDrawableSpan
 import android.view.SurfaceView
 import android.view.TextureView
 import android.view.View
@@ -215,7 +217,8 @@ internal object ViewMaskCollector {
                         return
                     }
                 }
-                view is TextView && config.maskAllImages && hasCompoundDrawable(view) -> {
+                view is TextView && config.maskAllImages &&
+                    (hasCompoundDrawable(view) || hasInlineDrawableSpan(view)) -> {
                     out.add(clippedSelfRect)
                     return
                 }
@@ -293,9 +296,24 @@ internal object ViewMaskCollector {
             textView.compoundDrawablesRelative.any { it != null }
     }
 
-    private fun isImageBearingDrawable(drawable: Drawable?, depth: Int = 0): Boolean {
-        if (drawable == null || depth > MAX_DRAWABLE_DEPTH) {
+    private fun hasInlineDrawableSpan(textView: TextView): Boolean {
+        return hasDynamicDrawableSpan(textView.text) || hasDynamicDrawableSpan(textView.hint)
+    }
+
+    private fun hasDynamicDrawableSpan(text: CharSequence?): Boolean {
+        val spanned = text as? Spanned ?: return false
+        if (spanned.isEmpty()) {
             return false
+        }
+        return spanned.getSpans(0, spanned.length, DynamicDrawableSpan::class.java).isNotEmpty()
+    }
+
+    private fun isImageBearingDrawable(drawable: Drawable?, depth: Int = 0): Boolean {
+        if (drawable == null) {
+            return false
+        }
+        if (depth > MAX_DRAWABLE_DEPTH) {
+            return true
         }
         if (drawable is BitmapDrawable ||
             drawable is NinePatchDrawable ||

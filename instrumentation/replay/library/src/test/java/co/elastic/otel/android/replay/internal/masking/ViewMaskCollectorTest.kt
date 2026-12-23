@@ -1765,6 +1765,100 @@ class ViewMaskCollectorTest {
         bitmap.recycle()
     }
 
+    @Test
+    fun `masks TextView inline ImageSpan in text and hint when maskAllImages is enabled without maskAllText`() {
+        val context = RuntimeEnvironment.getApplication()
+        val root = FrameLayout(context)
+        val bmp = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+        val textSpanView = TextView(context).apply {
+            text = android.text.SpannableString("inline [img]").apply {
+                setSpan(
+                    android.text.style.ImageSpan(context, bmp),
+                    7,
+                    12,
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                )
+            }
+        }
+        val hintSpanView = TextView(context).apply {
+            hint = android.text.SpannableString("hint [img]").apply {
+                setSpan(
+                    android.text.style.ImageSpan(context, bmp),
+                    5,
+                    10,
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                )
+            }
+        }
+        val plainTextView = TextView(context).apply {
+            text = "Plain text without spans"
+        }
+        root.addView(textSpanView)
+        root.addView(hintSpanView)
+        root.addView(plainTextView)
+
+        layoutView(root, 0, 0, 400, 300)
+        layoutView(textSpanView, 10, 10, 210, 50)
+        layoutView(hintSpanView, 10, 70, 210, 110)
+        layoutView(plainTextView, 10, 130, 210, 170)
+
+        val rects = ViewMaskCollector.collect(
+            root,
+            ReplayConfiguration(
+                enabled = true,
+                maskAllText = false,
+                maskAllImages = true,
+                maskAllInputs = false,
+            ),
+        )
+        assertThat(rects).containsExactlyInAnyOrder(
+            Rect(10, 10, 210, 50),
+            Rect(10, 70, 210, 110),
+        )
+        bmp.recycle()
+    }
+
+    @Test
+    fun `fails closed when background drawable nesting exceeds inspection depth budget`() {
+        val context = RuntimeEnvironment.getApplication()
+        val root = FrameLayout(context)
+        val bmp = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+        var deepBitmapDrawable: android.graphics.drawable.Drawable =
+            android.graphics.drawable.BitmapDrawable(context.resources, bmp)
+        repeat(8) {
+            deepBitmapDrawable = android.graphics.drawable.InsetDrawable(deepBitmapDrawable, 0)
+        }
+        val deepImageView = View(context).apply {
+            background = deepBitmapDrawable
+        }
+        var shallowColorDrawable: android.graphics.drawable.Drawable =
+            android.graphics.drawable.ColorDrawable(Color.LTGRAY)
+        repeat(3) {
+            shallowColorDrawable = android.graphics.drawable.InsetDrawable(shallowColorDrawable, 0)
+        }
+        val shallowColorView = View(context).apply {
+            background = shallowColorDrawable
+        }
+        root.addView(deepImageView)
+        root.addView(shallowColorView)
+
+        layoutView(root, 0, 0, 400, 300)
+        layoutView(deepImageView, 10, 10, 110, 110)
+        layoutView(shallowColorView, 130, 10, 230, 110)
+
+        val rects = ViewMaskCollector.collect(
+            root,
+            ReplayConfiguration(
+                enabled = true,
+                maskAllText = false,
+                maskAllImages = true,
+                maskAllInputs = false,
+            ),
+        )
+        assertThat(rects).containsExactly(Rect(10, 10, 110, 110))
+        bmp.recycle()
+    }
+
     private fun layoutView(view: View, left: Int, top: Int, right: Int, bottom: Int) {
         view.measure(
             View.MeasureSpec.makeMeasureSpec(right - left, View.MeasureSpec.EXACTLY),

@@ -102,7 +102,8 @@ internal class ReplayController(
             val previousConfig = config
             val sinkConfigChanged = config.maxChunkBytes != effectiveConfig.maxChunkBytes ||
                 config.videoBitRate != effectiveConfig.videoBitRate ||
-                config.segmentDurationMs != effectiveConfig.segmentDurationMs
+                config.segmentDurationMs != effectiveConfig.segmentDurationMs ||
+                config.frameRate != effectiveConfig.frameRate
             config = effectiveConfig
 
             if (!effectiveConfig.enabled) {
@@ -203,14 +204,24 @@ internal class ReplayController(
         if (handler == null || currentSink == null) {
             return
         }
-        if (Looper.myLooper() == handler.looper) {
+        val flushAction = {
             currentSink.flush()
+            synchronized(lock) {
+                // Re-seed capture after an explicit flush while still recording so a static
+                // screen starts a new segment instead of stalling on stale dedup state.
+                if (active && sessionSampled && !manuallyPaused && inForeground && sink === currentSink) {
+                    frameCapturer?.resetDedupState()
+                }
+            }
+        }
+        if (Looper.myLooper() == handler.looper) {
+            flushAction()
             return
         }
         val latch = CountDownLatch(1)
         if (handler.post {
                 try {
-                    currentSink.flush()
+                    flushAction()
                 } finally {
                     latch.countDown()
                 }
@@ -233,6 +244,8 @@ internal class ReplayController(
     internal fun getCurrentSegmentId(): String? = synchronized(lock) { currentSegmentId }
 
     internal fun getRecordingGeneration(): Long = synchronized(lock) { recordingGeneration }
+
+    internal fun getFrameCapturerForTest(): FrameCapturer? = synchronized(lock) { frameCapturer }
 
     internal fun handleFrame(frame: CapturedFrame) {
         val targetSink: ReplaySink?
@@ -315,6 +328,13 @@ internal class ReplayController(
             onActivityWindowResumed = { decorView, window ->
                 watcher.watchRootView(decorView, window)
                 frameCapturer?.markDirty()
+            },
+            onActivityWindowDestroyed = { decorView, window ->
+                if (decorView != null) {
+                    watcher.unwatchRootView(decorView, window)
+                } else if (window != null) {
+                    watcher.unwatchWindow(window)
+                }
             },
         )
         val capturer = FrameCapturer(

@@ -491,4 +491,67 @@ class Mp4VideoSinkTest {
 
         sink.close()
     }
+
+    @Test
+    fun `CleanRoomH264Encoder drainOutputLoop returns true only when EOS is observed`() {
+        // Stalled EOS drain without BUFFER_FLAG_END_OF_STREAM must return false.
+        val stalled = CleanRoomH264Encoder.drainOutputLoop(
+            endOfStream = true,
+            dequeueNext = { android.media.MediaCodec.INFO_TRY_AGAIN_LATER },
+            onFormatChanged = {},
+            onOutputBuffer = { false },
+        )
+        assertThat(stalled).isFalse()
+
+        // Active drain producing format change, output frames, then EOS must return true.
+        val sequence = ArrayDeque(
+            listOf(
+                android.media.MediaCodec.INFO_OUTPUT_FORMAT_CHANGED,
+                0,
+                android.media.MediaCodec.INFO_TRY_AGAIN_LATER,
+                1,
+            ),
+        )
+        var formatChanges = 0
+        val drainedIndices = mutableListOf<Int>()
+        val reachedEos = CleanRoomH264Encoder.drainOutputLoop(
+            endOfStream = true,
+            dequeueNext = { sequence.removeFirst() },
+            onFormatChanged = { formatChanges++ },
+            onOutputBuffer = { idx ->
+                drainedIndices.add(idx)
+                idx == 1
+            },
+        )
+        assertThat(reachedEos).isTrue()
+        assertThat(formatChanges).isEqualTo(1)
+        assertThat(drainedIndices).containsExactly(0, 1)
+    }
+
+    @Test
+    fun `CleanRoomH264Encoder releasePartialResources releases surface and stops started codec on partial init failure`() {
+        val events = mutableListOf<String>()
+        CleanRoomH264Encoder.releasePartialResources(
+            releaseSurface = {
+                events.add("surface.release")
+                throw IllegalStateException("simulated surface failure")
+            },
+            codecStarted = true,
+            stopCodec = {
+                events.add("codec.stop")
+                throw IllegalStateException("simulated stop failure")
+            },
+            releaseCodec = { events.add("codec.release") },
+        )
+        assertThat(events).containsExactly("surface.release", "codec.stop", "codec.release")
+
+        val notStartedEvents = mutableListOf<String>()
+        CleanRoomH264Encoder.releasePartialResources(
+            releaseSurface = { notStartedEvents.add("surface.release") },
+            codecStarted = false,
+            stopCodec = { notStartedEvents.add("codec.stop") },
+            releaseCodec = { notStartedEvents.add("codec.release") },
+        )
+        assertThat(notStartedEvents).containsExactly("surface.release", "codec.release")
+    }
 }

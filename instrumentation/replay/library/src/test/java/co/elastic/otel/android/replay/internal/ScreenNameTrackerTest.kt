@@ -120,4 +120,28 @@ class ScreenNameTrackerTest {
         activityB.destroy()
         tracker.close()
     }
+
+    @Test
+    fun `invokes onActivityWindowDestroyed on destroy so fallback window registrations are released`() {
+        val resumedWindows = mutableListOf<Pair<android.view.View, android.view.Window>>()
+        val destroyedWindows = mutableListOf<Pair<android.view.View?, android.view.Window?>>()
+        val tracker = ScreenNameTracker(
+            application = RuntimeEnvironment.getApplication(),
+            onActivityWindowResumed = { view, window -> resumedWindows.add(view to window) },
+            onActivityWindowDestroyed = { view, window -> destroyedWindows.add(view to window) },
+        )
+        tracker.start()
+
+        val controller = Robolectric.buildActivity(SampleActivity::class.java).create().start().resume()
+        val activity = controller.get()
+        assertThat(resumedWindows).hasSize(1)
+        assertThat(tracker.getResumedActivityWindow()?.second).isSameAs(activity.window)
+
+        controller.pause().stop().destroy()
+        assertThat(destroyedWindows).hasSize(1)
+        assertThat(destroyedWindows.single().second).isSameAs(activity.window)
+        assertThat(tracker.getResumedActivityWindow()).isNull()
+
+        tracker.close()
+    }
 }

@@ -507,4 +507,142 @@ class ReplayControllerTest {
         assertThat(bgError.get()).isNull()
         org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
     }
+
+    @Test
+    fun `updating frameRate while recording recreates video sink with new rate`() {
+        val otel = OpenTelemetrySdk.builder()
+            .setLoggerProvider(SdkLoggerProvider.builder().build())
+            .build()
+        val createdFrameRates = mutableListOf<Int>()
+        val controller = ReplayController(
+            application = RuntimeEnvironment.getApplication(),
+            openTelemetry = otel,
+            sessionObserver = FakeSessionObserver("00000000-0000-0000-0000-000000000001"),
+            sinkFactory = { config, emitter ->
+                createdFrameRates.add(config.frameRate)
+                FakeReplaySink(emitter)
+            },
+            apiLevelProvider = { 33 },
+        )
+
+        controller.updateConfiguration(ReplayConfiguration(enabled = true, frameRate = 1))
+        controller.updateConfiguration(ReplayConfiguration(enabled = true, frameRate = 2))
+        assertThat(createdFrameRates).containsExactly(1, 2)
+        controller.close()
+    }
+
+    @Test
+    fun `explicit flush while recording resets FrameCapturer dedup state so static screens resume capture`() {
+        val otel = OpenTelemetrySdk.builder()
+            .setLoggerProvider(SdkLoggerProvider.builder().build())
+            .build()
+        val controller = ReplayController(
+            application = RuntimeEnvironment.getApplication(),
+            openTelemetry = otel,
+            sessionObserver = FakeSessionObserver("00000000-0000-0000-0000-000000000001"),
+            sinkFactory = { _, emitter -> FakeReplaySink(emitter) },
+            apiLevelProvider = { 33 },
+        )
+
+        controller.updateConfiguration(ReplayConfiguration(enabled = true))
+        val capturer = controller.getFrameCapturerForTest()!!
+        val initialFrame = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.MAGENTA) }
+        assertThat(capturer.deliverIfChanged(initialFrame, 100L, 64, 64, "StaticScreen")).isTrue()
+
+        // Before flush, an identical static frame is deduplicated.
+        val duplicateFrame = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.MAGENTA) }
+        assertThat(capturer.deliverIfChanged(duplicateFrame, 200L, 64, 64, "StaticScreen")).isFalse()
+
+        // After an explicit flush while still recording, dedup state is cleared and dirty is re-armed.
+        controller.flush()
+        assertThat(capturer.isDirty()).isTrue()
+        val reseededFrame = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.MAGENTA) }
+        assertThat(capturer.deliverIfChanged(reseededFrame, 300L, 64, 64, "StaticScreen")).isTrue()
+
+        controller.close()
+    }
+
+    @Test
+    fun `FrameCapturer rearmDirtyIfValid restores dirty state only while capture generation is current`() {
+        val capturer = FrameCapturer(
+            mainHandler = Handler(Looper.getMainLooper()),
+            workerHandler = Handler(Looper.getMainLooper()),
+            rootWindowProvider = { null },
+            screenNameProvider = { "TestScreen" },
+            onFrameCaptured = { it.bitmap.recycle() },
+        )
+        capturer.start(ReplayConfiguration(enabled = true))
+        val gen = capturer.getCaptureGeneration()
+
+        // Simulate a tick consuming dirty before a transient PixelCopy failure.
+        val dirtyField = FrameCapturer::class.java.getDeclaredField("dirty").apply { isAccessible = true }
+        val dirtyFlag = dirtyField.get(capturer) as java.util.concurrent.atomic.AtomicBoolean
+        dirtyFlag.set(false)
+
+        capturer.rearmDirtyIfValid(gen)
+        assertThat(capturer.isDirty()).isTrue()
+
+        // Once paused (generation bumped), a stale failure must NOT re-arm dirty.
+        capturer.pause()
+        dirtyFlag.set(false)
+        capturer.rearmDirtyIfValid(gen)
+        assertThat(capturer.isDirty()).isFalse()
+
+        capturer.close()
+    }
+
+    @Test
+    fun `WindowWatcher unwatches fallback root view and restores window callback on view detach`() {
+        val watcher = co.elastic.otel.android.replay.internal.window.WindowWatcher(
+            onDraw = {},
+            onTouch = {},
+        )
+        val activityController = org.robolectric.Robolectric.buildActivity(ScreenNameTrackerTest.SampleActivity::class.java)
+            .create()
+            .start()
+            .resume()
+        val activity = activityController.get()
+        val window = activity.window
+        val originalCallback = window.callback
+        val rootView = window.decorView
+
+        watcher.watchRootView(rootView, window)
+        org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        assertThat(watcher.trackedDrawListenerCount()).isEqualTo(1)
+        assertThat(watcher.trackedDetachListenerCount()).isEqualTo(1)
+        assertThat(watcher.trackedWrappedWindowCount()).isEqualTo(1)
+        assertThat(window.callback).isNotSameAs(originalCallback)
+
+        // Explicit unwatchRootView removes draw/detach listeners and restores the original window callback.
+        watcher.unwatchRootView(rootView, window)
+        org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        assertThat(watcher.trackedDrawListenerCount()).isEqualTo(0)
+        assertThat(watcher.trackedDetachListenerCount()).isEqualTo(0)
+        assertThat(watcher.trackedWrappedWindowCount()).isEqualTo(0)
+        assertThat(window.callback).isSameAs(originalCallback)
+
+        // Re-watching and detaching the root view also cleans up automatically.
+        watcher.watchRootView(rootView, window)
+        org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertThat(watcher.trackedDrawListenerCount()).isEqualTo(1)
+        assertThat(window.callback).isNotSameAs(originalCallback)
+
+        val detachListenersField = co.elastic.otel.android.replay.internal.window.WindowWatcher::class.java
+            .getDeclaredField("detachListeners")
+            .apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val detachListener = (detachListenersField.get(watcher) as java.util.WeakHashMap<android.view.View, android.view.View.OnAttachStateChangeListener>)[rootView]!!
+        detachListener.onViewDetachedFromWindow(rootView)
+        org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        assertThat(watcher.trackedDrawListenerCount()).isEqualTo(0)
+        assertThat(watcher.trackedDetachListenerCount()).isEqualTo(0)
+        assertThat(watcher.trackedWrappedWindowCount()).isEqualTo(0)
+        assertThat(window.callback).isSameAs(originalCallback)
+
+        activityController.pause().stop().destroy()
+        watcher.close()
+    }
 }

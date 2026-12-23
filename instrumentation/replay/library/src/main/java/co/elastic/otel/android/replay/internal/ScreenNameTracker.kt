@@ -39,6 +39,7 @@ internal class ScreenNameTracker(
     private val application: Application,
     private val onForegroundChanged: (Boolean) -> Unit = {},
     private val onActivityWindowResumed: (View, Window) -> Unit = { _, _ -> },
+    private val onActivityWindowDestroyed: (View?, Window?) -> Unit = { _, _ -> },
 ) : Application.ActivityLifecycleCallbacks, Closeable {
 
     private val lifecycleLock = Any()
@@ -132,7 +133,13 @@ internal class ScreenNameTracker(
         synchronized(lifecycleLock) {
             startedActivities.remove(activity)
         }
+        val activeRef = activeActivityRef.get()
+        if (activeRef?.get() === activity) {
+            activeActivityRef.compareAndSet(activeRef, null)
+        }
         unregisterFragmentCallbacksIfAvailable(activity)
+        val window = activity.window
+        onActivityWindowDestroyed(window?.peekDecorView(), window)
     }
 
     override fun close() {

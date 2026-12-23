@@ -106,13 +106,17 @@ internal class CleanRoomH264Encoder(
             applyQualityTuning(this, Build.VERSION.SDK_INT, supportsVbr(codec))
         }
 
+        var createdSurface: Surface? = null
+        var codecStarted = false
         try {
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            inputSurface = codec.createInputSurface()
+            createdSurface = codec.createInputSurface()
+            inputSurface = createdSurface
             codec.start()
+            codecStarted = true
             muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         } catch (t: Throwable) {
-            safeReleasePartial()
+            safeReleasePartial(createdSurface, codecStarted)
             throw t
         }
     }
@@ -147,8 +151,8 @@ internal class CleanRoomH264Encoder(
                 return false
             }
             codec.signalEndOfInputStream()
-            drainOutput(endOfStream = true)
-            muxerStarted && outputFile.exists() && outputFile.length() > 0L
+            val reachedEos = drainOutput(endOfStream = true)
+            reachedEos && muxerStarted && outputFile.exists() && outputFile.length() > 0L
         } catch (t: Throwable) {
             logger.debug("H.264 segment finish failed", t)
             false
@@ -191,54 +195,41 @@ internal class CleanRoomH264Encoder(
         }
     }
 
-    private fun drainOutput(endOfStream: Boolean) {
-        var iterations = 0
-        val maxIterations = if (endOfStream) MAX_EOS_DRAIN_ITERATIONS else MAX_FRAME_DRAIN_ITERATIONS
+    private fun drainOutput(endOfStream: Boolean): Boolean {
         val timeoutUs = if (endOfStream) EOS_DRAIN_TIMEOUT_US else FRAME_DRAIN_TIMEOUT_US
-
-        while (iterations < maxIterations) {
-            val outputIndex = codec.dequeueOutputBuffer(bufferInfo, timeoutUs)
-            when {
-                outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                    if (!endOfStream) {
-                        return
-                    }
-                    iterations++
+        return drainOutputLoop(
+            endOfStream = endOfStream,
+            dequeueNext = { codec.dequeueOutputBuffer(bufferInfo, timeoutUs) },
+            onFormatChanged = {
+                if (!muxerStarted) {
+                    muxerTrackIndex = muxer.addTrack(codec.outputFormat)
+                    muxer.start()
+                    muxerStarted = true
                 }
-                outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                    if (!muxerStarted) {
-                        muxerTrackIndex = muxer.addTrack(codec.outputFormat)
-                        muxer.start()
-                        muxerStarted = true
-                    }
+            },
+            onOutputBuffer = { outputIndex ->
+                val encodedData = codec.getOutputBuffer(outputIndex)
+                val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                if (encodedData != null && bufferInfo.size > 0 && !isConfig && muxerStarted) {
+                    encodedData.position(bufferInfo.offset)
+                    encodedData.limit(bufferInfo.offset + bufferInfo.size)
+                    bufferInfo.presentationTimeUs = ptsMapper.nextOutputPtsUs(bufferInfo.presentationTimeUs)
+                    muxer.writeSampleData(muxerTrackIndex, encodedData, bufferInfo)
                 }
-                outputIndex >= 0 -> {
-                    val encodedData = codec.getOutputBuffer(outputIndex)
-                    val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                    if (encodedData != null && bufferInfo.size > 0 && !isConfig && muxerStarted) {
-                        encodedData.position(bufferInfo.offset)
-                        encodedData.limit(bufferInfo.offset + bufferInfo.size)
-                        bufferInfo.presentationTimeUs = ptsMapper.nextOutputPtsUs(bufferInfo.presentationTimeUs)
-                        muxer.writeSampleData(muxerTrackIndex, encodedData, bufferInfo)
-                    }
-                    val sawEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
-                    codec.releaseOutputBuffer(outputIndex, false)
-                    if (sawEos) {
-                        return
-                    }
-                    iterations++
-                }
-                else -> iterations++
-            }
-        }
+                val sawEos = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                codec.releaseOutputBuffer(outputIndex, false)
+                sawEos
+            },
+        )
     }
 
-    private fun safeReleasePartial() {
-        try {
-            codec.release()
-        } catch (_: Throwable) {
-            // Ignore during init failure cleanup.
-        }
+    private fun safeReleasePartial(surface: Surface?, codecStarted: Boolean) {
+        releasePartialResources(
+            releaseSurface = if (surface != null) ({ surface.release() }) else null,
+            codecStarted = codecStarted,
+            stopCodec = { codec.stop() },
+            releaseCodec = { codec.release() },
+        )
     }
 
     internal class PresentationTimeMapper {
@@ -272,6 +263,69 @@ internal class CleanRoomH264Encoder(
         private const val EOS_DRAIN_TIMEOUT_US = 100_000L
         private const val MAX_FRAME_DRAIN_ITERATIONS = 8
         private const val MAX_EOS_DRAIN_ITERATIONS = 10
+        private const val MAX_EOS_TOTAL_ITERATIONS = 128
+
+        internal fun releasePartialResources(
+            releaseSurface: (() -> Unit)?,
+            codecStarted: Boolean,
+            stopCodec: () -> Unit,
+            releaseCodec: () -> Unit,
+        ) {
+            if (releaseSurface != null) {
+                try {
+                    releaseSurface()
+                } catch (_: Throwable) {
+                    // Ignore during init failure cleanup.
+                }
+            }
+            if (codecStarted) {
+                try {
+                    stopCodec()
+                } catch (_: Throwable) {
+                    // Ignore during init failure cleanup.
+                }
+            }
+            try {
+                releaseCodec()
+            } catch (_: Throwable) {
+                // Ignore during init failure cleanup.
+            }
+        }
+
+        internal fun drainOutputLoop(
+            endOfStream: Boolean,
+            dequeueNext: () -> Int,
+            onFormatChanged: () -> Unit,
+            onOutputBuffer: (Int) -> Boolean,
+        ): Boolean {
+            var stallIterations = 0
+            var totalIterations = 0
+            val maxStallIterations = if (endOfStream) MAX_EOS_DRAIN_ITERATIONS else MAX_FRAME_DRAIN_ITERATIONS
+            val maxTotalIterations = if (endOfStream) MAX_EOS_TOTAL_ITERATIONS else MAX_FRAME_DRAIN_ITERATIONS
+
+            while (stallIterations < maxStallIterations && totalIterations < maxTotalIterations) {
+                totalIterations++
+                val outputIndex = dequeueNext()
+                when {
+                    outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                        if (!endOfStream) {
+                            return false
+                        }
+                        stallIterations++
+                    }
+                    outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        onFormatChanged()
+                    }
+                    outputIndex >= 0 -> {
+                        if (onOutputBuffer(outputIndex)) {
+                            return true
+                        }
+                    }
+                    else -> stallIterations++
+                }
+            }
+            return false
+        }
 
         // Bounded QP limits for API 31+ so Android 14's MediaCodec quality shaper respects
         // low-bitrate replay targets instead of overriding bitrate to ~1.5 Mbps.

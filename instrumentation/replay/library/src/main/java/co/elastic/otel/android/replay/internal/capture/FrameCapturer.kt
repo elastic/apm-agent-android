@@ -130,6 +130,16 @@ internal class FrameCapturer(
         dirty.set(true)
     }
 
+    internal fun isDirty(): Boolean = dirty.get()
+
+    internal fun getCaptureGeneration(): Long = captureGeneration.get()
+
+    internal fun rearmDirtyIfValid(generation: Long) {
+        if (isCaptureValid(generation)) {
+            dirty.set(true)
+        }
+    }
+
     fun resetDedupState() {
         invalidateInFlightAndDedup()
     }
@@ -289,6 +299,7 @@ internal class FrameCapturer(
             Choreographer.getInstance().postFrameCallback(frameCallback)
         } catch (t: Throwable) {
             pendingFrameCallback = null
+            rearmDirtyIfValid(generation)
             inFlightCaptureId.compareAndSet(captureId, 0L)
             logger.debug("Failed to schedule frame-synced capture", t)
         }
@@ -314,13 +325,14 @@ internal class FrameCapturer(
             rootView.height != sourceHeight ||
             isWindowSecure(window)
         ) {
+            rearmDirtyIfValid(generation)
             inFlightCaptureId.compareAndSet(captureId, 0L)
             return
         }
 
         val masksAtCopy = ViewMaskCollector.collect(rootView, activeConfig)
         if (!areMaskSnapshotsConsistent(masksBefore, masksAtCopy)) {
-            dirty.set(true)
+            rearmDirtyIfValid(generation)
             inFlightCaptureId.compareAndSet(captureId, 0L)
             return
         }
@@ -329,6 +341,7 @@ internal class FrameCapturer(
             Bitmap.createBitmap(scaledWidth, scaledHeight, Bitmap.Config.ARGB_8888)
         } catch (t: Throwable) {
             logger.debug("Failed to allocate replay capture bitmap", t)
+            rearmDirtyIfValid(generation)
             inFlightCaptureId.compareAndSet(captureId, 0L)
             return
         }
@@ -349,6 +362,7 @@ internal class FrameCapturer(
                         isWindowSecure(window)
                     ) {
                         bitmap.recycle()
+                        rearmDirtyIfValid(generation)
                         inFlightCaptureId.compareAndSet(captureId, 0L)
                         return@request
                     }
@@ -356,7 +370,7 @@ internal class FrameCapturer(
                     val masksAfter = ViewMaskCollector.collect(rootView, activeConfig)
                     if (!areMaskSnapshotsConsistent(masksAtCopy, masksAfter)) {
                         bitmap.recycle()
-                        dirty.set(true)
+                        rearmDirtyIfValid(generation)
                         inFlightCaptureId.compareAndSet(captureId, 0L)
                         return@request
                     }
@@ -383,6 +397,7 @@ internal class FrameCapturer(
                         }
                     ) {
                         bitmap.recycle()
+                        rearmDirtyIfValid(generation)
                         inFlightCaptureId.compareAndSet(captureId, 0L)
                     }
                 },
@@ -390,6 +405,7 @@ internal class FrameCapturer(
             )
         } catch (t: Throwable) {
             bitmap.recycle()
+            rearmDirtyIfValid(generation)
             inFlightCaptureId.compareAndSet(captureId, 0L)
             logger.debug("PixelCopy capture failed", t)
         }

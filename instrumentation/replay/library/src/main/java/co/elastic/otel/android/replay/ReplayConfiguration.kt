@@ -22,6 +22,16 @@ package co.elastic.otel.android.replay
  * Feature-flagged configuration for Android session replay (`mp4/h264`).
  * Disabled by default ([enabled] = false) so adding the instrumentation has zero runtime cost
  * until explicitly enabled.
+ *
+ * **Permissions:** Session replay adds no Android manifest permissions — `PixelCopy` and
+ * `View.draw` only capture windows belonging to the host application.
+ *
+ * **Masking scope:** [maskAllText], [maskAllImages], and [maskAllInputs] mask standard Android
+ * Views (`TextView`, `EditText`, `ImageView`, image-bearing drawables, `WebView`, `SurfaceView`,
+ * `TextureView`) and Compose text/input/image nodes automatically. Custom `View.onDraw` subclasses
+ * and Compose `Canvas` / `Modifier.drawBehind` drawing are not masked automatically and require
+ * explicit tagging via [ElasticSessionReplay.maskView] or [ElasticSessionReplay.MASK_VIEW_TAG]
+ * (for Compose, `Modifier.testTag(ElasticSessionReplay.MASK_VIEW_TAG)`).
  */
 data class ReplayConfiguration(
     val enabled: Boolean = false,

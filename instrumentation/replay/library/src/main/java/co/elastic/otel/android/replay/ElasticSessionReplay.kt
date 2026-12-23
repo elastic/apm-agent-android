@@ -23,6 +23,11 @@ import co.elastic.otel.android.replay.internal.ReplayController
 
 /**
  * Public entry point for configuring and controlling Android session replay.
+ *
+ * Session replay requires no additional Android manifest permissions (`PixelCopy` and `View.draw`
+ * only capture the app's own windows). Use [maskView] or [MASK_VIEW_TAG] (and in Compose,
+ * `Modifier.testTag(ElasticSessionReplay.MASK_VIEW_TAG)`) to explicitly mask custom `View.onDraw`
+ * views or Compose `Canvas` elements that are not covered by the default `maskAll*` rules.
  */
 object ElasticSessionReplay {
 

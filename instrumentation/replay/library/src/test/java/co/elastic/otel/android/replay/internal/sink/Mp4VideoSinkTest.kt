@@ -167,9 +167,10 @@ class Mp4VideoSinkTest {
         val json = JSONObject(record.bodyValue!!.asString())
         val payload = json.getJSONObject("data").getJSONObject("payload")
         assertThat(payload.getString("mime")).isEqualTo("video/mp4")
-        assertThat(payload.getInt("frameCount")).isEqualTo(2)
+        // 2 captured frames + 1 short tail closer to bound MediaMuxer final sample duration.
+        assertThat(payload.getInt("frameCount")).isEqualTo(3)
         val decoded = String(Base64.decode(payload.getString("data"), Base64.NO_WRAP))
-        assertThat(decoded).isEqualTo("FAKE_MP4_BYTES_2")
+        assertThat(decoded).isEqualTo("FAKE_MP4_BYTES_3")
 
         // Temp file was cleaned up immediately.
         assertThat(createdFiles).hasSize(1)
@@ -305,8 +306,12 @@ class Mp4VideoSinkTest {
             .getJSONObject("payload")
         assertThat(payload1.getLong("startTimestamp")).isEqualTo(1_000L)
         assertThat(payload1.getLong("endTimestamp")).isEqualTo(6_000L)
-        assertThat(payload1.getInt("frameCount")).isEqualTo(2)
-        assertThat(encoders[0].recordedPtsUs).containsExactly(0L, 5_000_000L)
+        assertThat(payload1.getInt("frameCount")).isEqualTo(3)
+        assertThat(encoders[0].recordedPtsUs).containsExactly(
+            0L,
+            5_000_000L,
+            5_000_000L + Mp4VideoSink.TAIL_CLOSER_DELTA_US,
+        )
 
         // Another 5s static interval elapses -> timer finalizes segment 2 and reseeds segment 3.
         nowMs.set(11_000L)
@@ -318,8 +323,12 @@ class Mp4VideoSinkTest {
             .getJSONObject("payload")
         assertThat(payload2.getLong("startTimestamp")).isEqualTo(6_000L)
         assertThat(payload2.getLong("endTimestamp")).isEqualTo(11_000L)
-        assertThat(payload2.getInt("frameCount")).isEqualTo(2)
-        assertThat(encoders[1].recordedPtsUs).containsExactly(0L, 5_000_000L)
+        assertThat(payload2.getInt("frameCount")).isEqualTo(3)
+        assertThat(encoders[1].recordedPtsUs).containsExactly(
+            0L,
+            5_000_000L,
+            5_000_000L + Mp4VideoSink.TAIL_CLOSER_DELTA_US,
+        )
 
         // Partial 3s static interval before close -> flushes segment 3 without leaving a trailing stub.
         nowMs.set(14_000L)
@@ -331,8 +340,12 @@ class Mp4VideoSinkTest {
             .getJSONObject("payload")
         assertThat(payload3.getLong("startTimestamp")).isEqualTo(11_000L)
         assertThat(payload3.getLong("endTimestamp")).isEqualTo(14_000L)
-        assertThat(payload3.getInt("frameCount")).isEqualTo(2)
-        assertThat(encoders[2].recordedPtsUs).containsExactly(0L, 3_000_000L)
+        assertThat(payload3.getInt("frameCount")).isEqualTo(3)
+        assertThat(encoders[2].recordedPtsUs).containsExactly(
+            0L,
+            3_000_000L,
+            3_000_000L + Mp4VideoSink.TAIL_CLOSER_DELTA_US,
+        )
     }
 
     @Test
@@ -386,8 +399,96 @@ class Mp4VideoSinkTest {
             .getJSONObject("payload")
         assertThat(payload.getLong("startTimestamp")).isEqualTo(1_000L)
         assertThat(payload.getLong("endTimestamp")).isEqualTo(11_000L)
-        assertThat(payload.getInt("frameCount")).isEqualTo(2)
-        assertThat(encoders.single().recordedPtsUs).containsExactly(0L, 10_000_000L)
+        assertThat(payload.getInt("frameCount")).isEqualTo(3)
+        assertThat(encoders.single().recordedPtsUs).containsExactly(
+            0L,
+            10_000_000L,
+            10_000_000L + Mp4VideoSink.TAIL_CLOSER_DELTA_US,
+        )
+        sink.close()
+    }
+
+    @Test
+    fun `bounds final sample PTS delta on sparse 15s segments without inflating dense segments`() {
+        val exporter = InMemoryLogRecordExporter.create()
+        val otel = OpenTelemetrySdk.builder()
+            .setLoggerProvider(
+                SdkLoggerProvider.builder()
+                    .addLogRecordProcessor(SimpleLogRecordProcessor.create(exporter))
+                    .build(),
+            )
+            .build()
+        val emitter = ReplayLogEmitter.create(otel, maxChunkBytes = 262_144)
+        val nowMs = AtomicLong(1_000L)
+        val encoders = mutableListOf<FakeVideoSegmentEncoder>()
+        val cacheDir = File(RuntimeEnvironment.getApplication().cacheDir, "mp4-sparse-tail-test")
+
+        val sink = Mp4VideoSink(
+            cacheDir = cacheDir,
+            emitter = emitter,
+            config = ReplayConfiguration(
+                enabled = true,
+                frameRate = 1,
+                segmentDurationMs = 15_000L,
+            ),
+            encoderFactory = { file, w, h, _, _ ->
+                FakeVideoSegmentEncoder(file, w, h).also { encoders.add(it) }
+            },
+            apiLevelProvider = { 33 },
+            scheduler = Handler(Looper.getMainLooper()),
+            clockMs = { nowMs.get() },
+        )
+
+        // Segment 1: sparse 15 s static segment (frames at 0 s, 0.8 s, 1.7 s, then static until 15.0 s).
+        sink.startSegment(sessionId = "sess-sparse", segmentId = "seg-sparse-1")
+        for (offsetMs in listOf(0L, 800L, 1_700L)) {
+            nowMs.set(1_000L + offsetMs)
+            sink.onFrame(
+                CapturedFrame(
+                    bitmap = Bitmap.createBitmap(180, 320, Bitmap.Config.ARGB_8888),
+                    timestampMs = 1_000L + offsetMs,
+                    sourceWidth = 360,
+                    sourceHeight = 640,
+                    screenName = "SparseScreen",
+                ),
+            )
+        }
+        nowMs.set(16_000L)
+        shadowOf(Looper.getMainLooper()).idleFor(15, TimeUnit.SECONDS)
+
+        // Penultimate delta must be bounded to TAIL_CLOSER_DELTA_US instead of 13.3 s,
+        // keeping MPEG4Writer's total container duration (~15.02 s) instead of 28.3 s.
+        val sparsePts = encoders[0].recordedPtsUs
+        assertThat(sparsePts).containsExactly(
+            0L,
+            800_000L,
+            1_700_000L,
+            15_000_000L,
+            15_000_000L + Mp4VideoSink.TAIL_CLOSER_DELTA_US,
+        )
+        val estimatedMuxerDurationUs = sparsePts.last() + (sparsePts.last() - sparsePts[sparsePts.size - 2])
+        assertThat(estimatedMuxerDurationUs).isEqualTo(15_000_000L + 2 * Mp4VideoSink.TAIL_CLOSER_DELTA_US)
+
+        // Segment 2: dense 1 fps segment (1 frame every 1 s) must NOT append an extra closer frame.
+        sink.startSegment(sessionId = "sess-dense", segmentId = "seg-dense-1")
+        val denseStart = 30_000L
+        for (sec in 0..15) {
+            val ts = denseStart + sec * 1_000L
+            nowMs.set(ts)
+            sink.onFrame(
+                CapturedFrame(
+                    bitmap = Bitmap.createBitmap(180, 320, Bitmap.Config.ARGB_8888),
+                    timestampMs = ts,
+                    sourceWidth = 360,
+                    sourceHeight = 640,
+                    screenName = "DenseScreen",
+                ),
+            )
+        }
+        val denseEncoder = encoders.last()
+        assertThat(denseEncoder.recordedPtsUs).hasSize(16)
+        assertThat(denseEncoder.recordedPtsUs.last()).isEqualTo(15_000_000L)
+
         sink.close()
     }
 }

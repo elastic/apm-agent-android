@@ -69,6 +69,8 @@ internal class Mp4VideoSink(
     private var videoStartMs: Long = 0L
     private var videoOpenClockMs: Long = 0L
     private var lastFrameMs: Long = 0L
+    private var previousFramePtsUs: Long = -1L
+    private var lastFramePtsUs: Long = -1L
     private var lastScreenName: String? = null
     private var lastFrameBitmap: Bitmap? = null
     private var encoderSeededFromStaticRotation: Boolean = false
@@ -105,7 +107,7 @@ internal class Mp4VideoSink(
 
             val encoder = activeEncoder ?: openEncoder(width, height, frame.timestampMs) ?: return
             val ptsUs = ((frame.timestampMs - videoStartMs).coerceAtLeast(0L)) * 1000L
-            encoder.encodeFrame(frame.bitmap, ptsUs)
+            encodeFrameTracked(encoder, frame.bitmap, ptsUs)
             encoderSeededFromStaticRotation = false
             lastFrameMs = frame.timestampMs
             lastScreenName = frame.screenName
@@ -158,7 +160,7 @@ internal class Mp4VideoSink(
             val minDeltaMs = if (minimumEndMs != null) 1L else MIN_STATIC_FLUSH_REPEAT_MS
             if (retained != null && !retained.isRecycled && targetEndMs - lastFrameMs >= minDeltaMs) {
                 val ptsUs = ((targetEndMs - videoStartMs).coerceAtLeast(0L)) * 1000L
-                encoder.encodeFrame(retained, ptsUs)
+                encodeFrameTracked(encoder, retained, ptsUs)
                 encoderSeededFromStaticRotation = false
                 lastFrameMs = targetEndMs
             } else if (encoderSeededFromStaticRotation) {
@@ -170,7 +172,7 @@ internal class Mp4VideoSink(
             if (canReseed && retained != null && !retained.isRecycled) {
                 val nextEncoder = openEncoder(retained.width, retained.height, targetEndMs)
                 if (nextEncoder != null) {
-                    nextEncoder.encodeFrame(retained, 0L)
+                    encodeFrameTracked(nextEncoder, retained, 0L)
                     encoderSeededFromStaticRotation = true
                 } else {
                     releaseLastFrameBitmap()
@@ -218,6 +220,8 @@ internal class Mp4VideoSink(
             videoStartMs = startTimestampMs
             videoOpenClockMs = clockMs()
             lastFrameMs = startTimestampMs
+            previousFramePtsUs = -1L
+            lastFramePtsUs = -1L
             scheduler?.removeCallbacks(rotationRunnable)
             scheduler?.postDelayed(rotationRunnable, config.segmentDurationMs)
             encoder
@@ -228,13 +232,48 @@ internal class Mp4VideoSink(
         }
     }
 
+    private fun encodeFrameTracked(
+        encoder: VideoSegmentEncoder,
+        bitmap: Bitmap,
+        ptsUs: Long,
+    ) {
+        encoder.encodeFrame(bitmap, ptsUs)
+        previousFramePtsUs = lastFramePtsUs
+        lastFramePtsUs = ptsUs
+    }
+
+    /**
+     * AOSP MediaMuxer (MPEG4Writer) derives the final sample's stts duration by repeating the
+     * penultimate inter-frame delta. On sparse segments (e.g. a 15 s static gap before the tail
+     * frame), that doubles the container duration (~30 s). Appending a short closing repeat frame
+     * bounds the final sample duration to [TAIL_CLOSER_DELTA_US].
+     */
+    private fun appendTailCloserIfSparse(encoder: VideoSegmentEncoder) {
+        if (previousFramePtsUs < 0L || lastFramePtsUs < 0L) {
+            return
+        }
+        val maxFinalSampleDeltaUs = 1_000_000L / config.frameRate.coerceAtLeast(1)
+        if (lastFramePtsUs - previousFramePtsUs <= maxFinalSampleDeltaUs) {
+            return
+        }
+        val retained = lastFrameBitmap
+        if (retained != null && !retained.isRecycled) {
+            encodeFrameTracked(encoder, retained, lastFramePtsUs + TAIL_CLOSER_DELTA_US)
+        }
+    }
+
     private fun finalizeActiveVideo(releaseRetainedBitmap: Boolean = true) {
         scheduler?.removeCallbacks(rotationRunnable)
         encoderSeededFromStaticRotation = false
-        if (releaseRetainedBitmap) {
-            releaseLastFrameBitmap()
+        val encoder = activeEncoder
+        if (encoder == null) {
+            previousFramePtsUs = -1L
+            lastFramePtsUs = -1L
+            if (releaseRetainedBitmap) {
+                releaseLastFrameBitmap()
+            }
+            return
         }
-        val encoder = activeEncoder ?: return
         activeEncoder = null
         val outputFile = encoder.outputFile
         val startMs = videoStartMs
@@ -242,6 +281,7 @@ internal class Mp4VideoSink(
         val screenName = lastScreenName
         val currentSegmentId = segmentId
         try {
+            appendTailCloserIfSparse(encoder)
             val finished = encoder.finish()
             if (!finished || currentSegmentId.isEmpty() || !outputFile.exists()) {
                 return
@@ -272,6 +312,16 @@ internal class Mp4VideoSink(
         } catch (t: Throwable) {
             logger.debug("Failed to emit MP4 replay segment", t)
         } finally {
+            try {
+                encoder.close()
+            } catch (_: Throwable) {
+                // Best-effort cleanup if appendTailCloserIfSparse threw before finish().
+            }
+            previousFramePtsUs = -1L
+            lastFramePtsUs = -1L
+            if (releaseRetainedBitmap) {
+                releaseLastFrameBitmap()
+            }
             outputFile.delete()
         }
     }
@@ -279,6 +329,8 @@ internal class Mp4VideoSink(
     private fun discardActiveVideo() {
         scheduler?.removeCallbacks(rotationRunnable)
         encoderSeededFromStaticRotation = false
+        previousFramePtsUs = -1L
+        lastFramePtsUs = -1L
         releaseLastFrameBitmap()
         val encoder = activeEncoder ?: return
         activeEncoder = null
@@ -316,6 +368,7 @@ internal class Mp4VideoSink(
         const val VIDEO_EVENT_TYPE = 5L
         private const val REPLAY_CACHE_SUBDIR = "elastic-replay"
         private const val MIN_STATIC_FLUSH_REPEAT_MS = 250L
+        internal const val TAIL_CLOSER_DELTA_US = 10_000L
 
         internal fun buildVideoEnvelopeJson(
             startTimestampMs: Long,

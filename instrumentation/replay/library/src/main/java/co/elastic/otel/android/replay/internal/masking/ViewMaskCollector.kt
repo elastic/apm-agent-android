@@ -335,9 +335,23 @@ internal object ViewMaskCollector {
         }
         if (drawable is DrawableContainer) {
             val current = drawable.current
-            if (current !== drawable) {
-                return isImageBearingDrawable(current, depth + 1)
+            if (current !== drawable && isImageBearingDrawable(current, depth + 1)) {
+                return true
             }
+            // Inspect instantiated container children as well so drawables still rendering during
+            // an exit fade (e.g. StateListDrawable with exitFadeDuration) remain masked.
+            val state = drawable.constantState as? DrawableContainer.DrawableContainerState
+            val children = state?.children
+            if (children != null) {
+                val count = minOf(state.childCount, children.size)
+                for (i in 0 until count) {
+                    val child = children[i]
+                    if (child != null && child !== drawable && isImageBearingDrawable(child, depth + 1)) {
+                        return true
+                    }
+                }
+            }
+            return false
         }
         return false
     }

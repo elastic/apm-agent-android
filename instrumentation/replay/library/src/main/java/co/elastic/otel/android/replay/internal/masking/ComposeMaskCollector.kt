@@ -185,9 +185,6 @@ internal object ComposeMaskCollector {
             )
             if (maskRect != null && !maskRect.isEmpty) {
                 out.add(maskRect)
-                if (semantics?.isClearingSemantics != true) {
-                    return
-                }
             }
         }
 

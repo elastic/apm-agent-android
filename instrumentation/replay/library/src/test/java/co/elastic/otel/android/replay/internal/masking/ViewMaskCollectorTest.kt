@@ -847,6 +847,8 @@ class ViewMaskCollectorTest {
     private class FakeTextStringSimpleElementUnreadable(
         @Suppress("unused") val overflow: Int = 1,
     )
+    private class FakePainterElement
+
     private class FakeModifierInfo(private val mod: Any) {
         @Suppress("unused")
         fun getModifier(): Any = mod
@@ -1857,6 +1859,101 @@ class ViewMaskCollectorTest {
         )
         assertThat(rects).containsExactly(Rect(10, 10, 110, 110))
         bmp.recycle()
+    }
+
+    @Test
+    fun `masks StateListDrawable background containing a BitmapDrawable even when ColorDrawable state is active`() {
+        val context = RuntimeEnvironment.getApplication()
+        val root = FrameLayout(context)
+        val bmp = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+        val stateListWithBitmap = android.graphics.drawable.StateListDrawable().apply {
+            setExitFadeDuration(500)
+            addState(
+                intArrayOf(android.R.attr.state_pressed),
+                android.graphics.drawable.BitmapDrawable(context.resources, bmp),
+            )
+            addState(
+                android.util.StateSet.WILD_CARD,
+                android.graphics.drawable.ColorDrawable(Color.WHITE),
+            )
+            // Transition from pressed (BitmapDrawable) to default (ColorDrawable) so exit fade is active.
+            state = intArrayOf(android.R.attr.state_pressed)
+            state = intArrayOf()
+        }
+        val colorOnlyStateList = android.graphics.drawable.StateListDrawable().apply {
+            addState(
+                intArrayOf(android.R.attr.state_pressed),
+                android.graphics.drawable.ColorDrawable(Color.GRAY),
+            )
+            addState(
+                android.util.StateSet.WILD_CARD,
+                android.graphics.drawable.ColorDrawable(Color.WHITE),
+            )
+            state = intArrayOf()
+        }
+        val fadingImageView = View(context).apply { background = stateListWithBitmap }
+        val colorOnlyView = View(context).apply { background = colorOnlyStateList }
+        root.addView(fadingImageView)
+        root.addView(colorOnlyView)
+
+        layoutView(root, 0, 0, 400, 300)
+        layoutView(fadingImageView, 10, 10, 110, 110)
+        layoutView(colorOnlyView, 130, 10, 230, 110)
+
+        val rects = ViewMaskCollector.collect(
+            root,
+            ReplayConfiguration(
+                enabled = true,
+                maskAllText = false,
+                maskAllImages = true,
+                maskAllInputs = false,
+            ),
+        )
+        assertThat(rects).containsExactly(Rect(10, 10, 110, 110))
+        bmp.recycle()
+    }
+
+    @Test
+    fun `ComposeMaskCollector traverses children of automatically masked containers so overflowing sensitive descendants are masked`() {
+        val overflowingPasswordChild = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(10f, 120f, 220f, 170f),
+            semantics = SemanticsConfiguration().apply {
+                set(SemanticsProperties.Password, Unit)
+            },
+        )
+        val overflowingTextChild = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(10f, 180f, 220f, 220f),
+            semantics = SemanticsConfiguration().apply {
+                set(SemanticsProperties.Text, listOf(AnnotatedString("Overflowing secret")))
+            },
+        )
+        val imageContainer = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(10f, 10f, 110f, 60f),
+            semantics = SemanticsConfiguration(),
+            modifiers = listOf(FakeModifierInfo(FakePainterElement())),
+            children = listOf(overflowingPasswordChild, overflowingTextChild),
+        )
+        val root = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(0f, 0f, 400f, 300f),
+            semantics = SemanticsConfiguration(),
+            children = listOf(imageContainer),
+        )
+
+        val rects = mutableListOf<Rect>()
+        ComposeMaskCollector.walkNode(
+            node = root,
+            clipRect = Rect(0, 0, 400, 300),
+            rootOriginX = 0,
+            rootOriginY = 0,
+            config = ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = true, maskAllInputs = true),
+            inheritedTag = ViewMaskCollector.TagOverride.NONE,
+            out = rects,
+        )
+        assertThat(rects).containsExactlyInAnyOrder(
+            Rect(10, 10, 110, 60),
+            Rect(10, 120, 220, 170),
+            Rect(10, 180, 220, 220),
+        )
     }
 
     private fun layoutView(view: View, left: Int, top: Int, right: Int, bottom: Int) {

@@ -1956,6 +1956,125 @@ class ViewMaskCollectorTest {
         )
     }
 
+    @Test
+    fun `masks TextView and explicitly masked views hosted in ViewGroupOverlay`() {
+        val context = RuntimeEnvironment.getApplication()
+        val root = FrameLayout(context)
+        val overlayText = TextView(context).apply { text = "OVERLAY_SECRET_99" }
+        val overlayTagged = View(context).apply { tag = ElasticSessionReplay.MASK_VIEW_TAG }
+        val overlayBitmap = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+        val overlayDrawable = android.graphics.drawable.BitmapDrawable(context.resources, overlayBitmap).apply {
+            setBounds(250, 20, 320, 90)
+        }
+
+        layoutView(root, 0, 0, 400, 300)
+        layoutView(overlayText, 20, 30, 180, 70)
+        layoutView(overlayTagged, 20, 110, 120, 160)
+        root.overlay.add(overlayText)
+        root.overlay.add(overlayTagged)
+        root.overlay.add(overlayDrawable)
+
+        val rects = ViewMaskCollector.collect(
+            root,
+            ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = true, maskAllInputs = false),
+        )
+        assertThat(rects).containsExactlyInAnyOrder(
+            Rect(20, 30, 180, 70),
+            Rect(20, 110, 120, 160),
+            Rect(250, 20, 320, 90),
+        )
+        overlayBitmap.recycle()
+    }
+
+    @Test
+    fun `masks rendered TextView with active or fillAfter TranslateAnimation across enclosing clip bounds while keeping AlphaAnimation tight`() {
+        val context = RuntimeEnvironment.getApplication()
+        val root = FrameLayout(context).apply {
+            setBackgroundColor(Color.WHITE)
+        }
+        val container = FrameLayout(context)
+        val animatedText = TextView(context).apply {
+            text = "ANIM_SECRET_77"
+            setTextColor(Color.BLACK)
+            textSize = 20f
+        }
+        container.addView(animatedText)
+        root.addView(container)
+
+        layoutView(root, 0, 0, 400, 200)
+        layoutView(container, 10, 10, 380, 180)
+        layoutView(animatedText, 10, 20, 140, 70)
+
+        // Start a TranslateAnimation that shifts the rendered text right by +180px (well outside 20..150).
+        val translateAnim = android.view.animation.TranslateAnimation(0f, 180f, 0f, 0f).apply {
+            duration = 500L
+            fillAfter = true
+            initialize(animatedText.width, animatedText.height, container.width, container.height)
+            startTime = 0L
+        }
+        animatedText.animation = translateAnim
+
+        // Advance the animation to completion (still latched by fillAfter = true) and render onto a bitmap.
+        val transform = android.view.animation.Transformation()
+        translateAnim.getTransformation(1_000L, transform)
+        assertThat(translateAnim.hasEnded()).isTrue()
+
+        val bitmap = Bitmap.createBitmap(400, 200, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
+        val canvas = Canvas(bitmap)
+        canvas.save()
+        canvas.translate(container.left.toFloat(), container.top.toFloat())
+        canvas.clipRect(0, 0, container.width, container.height)
+        canvas.translate(animatedText.left.toFloat(), animatedText.top.toFloat())
+        canvas.concat(transform.matrix)
+        animatedText.draw(canvas)
+        canvas.restore()
+
+        // Sanity check: translated text genuinely painted outside un-animated layout bounds (20, 30, 150, 80).
+        val unAnimatedRect = Rect(20, 30, 150, 80)
+        var preMaskTranslatedPixels = 0
+        for (y in 0 until 200) {
+            for (x in 0 until 400) {
+                if (!unAnimatedRect.contains(x, y) && bitmap.getPixel(x, y) != Color.WHITE) {
+                    preMaskTranslatedPixels++
+                }
+            }
+        }
+        assertThat(preMaskTranslatedPixels).isGreaterThan(0)
+
+        val masks = ViewMaskCollector.collect(
+            root,
+            ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+        )
+        // Must expand to container clip bounds (10, 10, 380, 180) so translated pixels are fully masked.
+        assertThat(masks).containsExactly(Rect(10, 10, 380, 180))
+
+        val maskColor = 0xFF1F2329.toInt()
+        BitmapMasker.applyMasks(bitmap, masks, 400, 200)
+        var leakedPixels = 0
+        for (y in 0 until 200) {
+            for (x in 0 until 400) {
+                val pixel = bitmap.getPixel(x, y)
+                if (pixel != Color.WHITE && pixel != maskColor) {
+                    leakedPixels++
+                }
+            }
+        }
+        assertThat(leakedPixels).isEqualTo(0)
+        bitmap.recycle()
+
+        // Pure AlphaAnimation never transforms geometry, so mask stays tight to layout bounds (20, 30, 150, 80).
+        val alphaAnim = android.view.animation.AlphaAnimation(0.5f, 1f).apply {
+            duration = 500L
+            startTime = 0L
+        }
+        animatedText.animation = alphaAnim
+        val alphaMasks = ViewMaskCollector.collect(
+            root,
+            ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+        )
+        assertThat(alphaMasks).containsExactly(Rect(20, 30, 150, 80))
+    }
+
     private fun layoutView(view: View, left: Int, top: Int, right: Int, bottom: Int) {
         view.measure(
             View.MeasureSpec.makeMeasureSpec(right - left, View.MeasureSpec.EXACTLY),

@@ -18,6 +18,7 @@
  */
 package co.elastic.otel.android.replay.internal.masking
 
+import android.annotation.SuppressLint
 import android.graphics.Matrix
 import android.graphics.Rect
 import android.graphics.RectF
@@ -35,12 +36,17 @@ import android.view.SurfaceView
 import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOverlay
+import android.view.animation.AlphaAnimation
+import android.view.animation.Animation
+import android.view.animation.AnimationSet
 import android.webkit.WebView
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.TextView
 import co.elastic.otel.android.replay.ElasticSessionReplay
 import co.elastic.otel.android.replay.ReplayConfiguration
+import java.lang.reflect.Field
 import kotlin.math.ceil
 import kotlin.math.floor
 
@@ -83,6 +89,7 @@ internal object ViewMaskCollector {
             rootOriginY = rootLocation[1],
             config = config,
             inheritedTag = TagOverride.NONE,
+            hasActiveLegacyTransform = false,
             out = out,
         )
         return out
@@ -96,33 +103,38 @@ internal object ViewMaskCollector {
         rootOriginY: Int,
         config: ReplayConfiguration,
         inheritedTag: TagOverride,
+        hasActiveLegacyTransform: Boolean,
         out: MutableList<Rect>,
     ) {
         if (view.visibility != View.VISIBLE || view.alpha <= 0f) {
             return
         }
 
+        val legacyTransformActive =
+            hasActiveLegacyTransform || hasGeometryAffectingLegacyAnimation(view.animation)
         val allowsUnclippedChildren = view is ViewGroup && !view.clipChildren
         val hasSize = view.width > 0 && view.height > 0
         if (!hasSize && !allowsUnclippedChildren) {
             return
         }
 
+        // Legacy View Animations (Translate/Scale/Rotate) are applied at draw time outside
+        // View.matrix, so fail closed to the enclosing clipRect while active or latched via fillAfter.
         val clippedSelfRect = if (hasSize) {
-            val mapped = mapRectOutward(
-                matrix = viewMatrix,
-                left = 0f,
-                top = 0f,
-                right = view.width.toFloat(),
-                bottom = view.height.toFloat(),
-            )
-            if (mapped.intersect(clipRect) && !mapped.isEmpty) mapped else null
+            if (legacyTransformActive) {
+                if (!clipRect.isEmpty) Rect(clipRect) else null
+            } else {
+                val mapped = mapRectOutward(
+                    matrix = viewMatrix,
+                    left = 0f,
+                    top = 0f,
+                    right = view.width.toFloat(),
+                    bottom = view.height.toFloat(),
+                )
+                if (mapped.intersect(clipRect) && !mapped.isEmpty) mapped else null
+            }
         } else {
             null
-        }
-
-        if (clippedSelfRect == null && !allowsUnclippedChildren) {
-            return
         }
 
         val directTag = when (view.tag) {
@@ -134,6 +146,31 @@ internal object ViewMaskCollector {
             inheritedTag == TagOverride.MASK || directTag == TagOverride.MASK -> TagOverride.MASK
             directTag != TagOverride.NONE -> directTag
             else -> inheritedTag
+        }
+
+        val viewOverlay = readViewOverlay(view)
+        if (clippedSelfRect == null && !allowsUnclippedChildren && viewOverlay == null) {
+            return
+        }
+
+        // Compute effectiveTag before inspecting overlays so overlay views inherit MASK.
+        val matchesMaskClass = tagOverride != TagOverride.MASK &&
+            directTag != TagOverride.UNMASK &&
+            matchesAnyClass(view, config.effectiveMaskViewClasses)
+        val effectiveTag = if (matchesMaskClass) TagOverride.MASK else tagOverride
+
+        if (viewOverlay != null) {
+            walkViewOverlay(
+                overlay = viewOverlay,
+                viewMatrix = viewMatrix,
+                clipRect = clipRect,
+                rootOriginX = rootOriginX,
+                rootOriginY = rootOriginY,
+                config = config,
+                inheritedTag = effectiveTag,
+                hasActiveLegacyTransform = legacyTransformActive,
+                out = out,
+            )
         }
 
         // 1. MASK_VIEW_TAG (direct or inherited) always masks.
@@ -155,25 +192,19 @@ internal object ViewMaskCollector {
 
         // 3. maskViewClasses masks unless directly tagged UNMASK (not bypassed by ancestor UNMASK),
         //    propagates MASK to children when clipChildren=false, and beats unmaskViewClasses.
-        val effectiveTag = if (
-            tagOverride != TagOverride.MASK &&
-            directTag != TagOverride.UNMASK &&
-            matchesAnyClass(view, config.effectiveMaskViewClasses)
-        ) {
+        if (matchesMaskClass) {
             if (clippedSelfRect != null) {
                 out.add(clippedSelfRect)
             }
             if (!allowsUnclippedChildren) {
                 return
             }
-            TagOverride.MASK
-        } else {
-            tagOverride
         }
 
         if (clippedSelfRect != null &&
             view.javaClass.name == ComposeMaskCollector.ANDROID_COMPOSE_VIEW_CLASS
         ) {
+            val sizeBeforeCompose = out.size
             ComposeMaskCollector.collect(
                 composeView = view,
                 composeBoundsInRoot = clippedSelfRect,
@@ -183,6 +214,12 @@ internal object ViewMaskCollector {
                 initialTag = effectiveTag,
                 out = out,
             )
+            if (legacyTransformActive && out.size > sizeBeforeCompose) {
+                while (out.size > sizeBeforeCompose) {
+                    out.removeAt(out.lastIndex)
+                }
+                out.add(clippedSelfRect)
+            }
             // Continue traversing ViewGroup children so native views hosted via Compose AndroidView
             // (WebView, EditText/password, ImageView, tagged views) are also masked.
         }
@@ -246,7 +283,7 @@ internal object ViewMaskCollector {
         }
 
         if (view is ViewGroup) {
-            val childClip = if (allowsUnclippedChildren) {
+            val childClip = if (allowsUnclippedChildren || legacyTransformActive) {
                 clipRect
             } else {
                 clippedSelfRect ?: return
@@ -273,9 +310,165 @@ internal object ViewMaskCollector {
                     rootOriginY = rootOriginY,
                     config = config,
                     inheritedTag = effectiveTag,
+                    hasActiveLegacyTransform = legacyTransformActive,
                     out = out,
                 )
             }
+        }
+    }
+
+    private fun walkViewOverlay(
+        overlay: ViewOverlay,
+        viewMatrix: Matrix,
+        clipRect: Rect,
+        rootOriginX: Int,
+        rootOriginY: Int,
+        config: ReplayConfiguration,
+        inheritedTag: TagOverride,
+        hasActiveLegacyTransform: Boolean,
+        out: MutableList<Rect>,
+    ) {
+        val overlayGroup = readOverlayViewGroup(overlay)
+        if (overlayGroup == null) {
+            if (!clipRect.isEmpty) {
+                out.add(Rect(clipRect))
+            }
+            return
+        }
+
+        if (config.maskAllImages && inheritedTag != TagOverride.UNMASK) {
+            val drawablesField = overlayDrawablesField
+            if (drawablesField == null) {
+                if (!clipRect.isEmpty) {
+                    out.add(Rect(clipRect))
+                }
+            } else {
+                val drawables = try {
+                    drawablesField.get(overlayGroup) as? List<*>
+                } catch (_: Throwable) {
+                    if (!clipRect.isEmpty) {
+                        out.add(Rect(clipRect))
+                    }
+                    null
+                }
+                if (drawables != null) {
+                    for (entry in drawables) {
+                        val drawable = entry as? Drawable ?: continue
+                        if (!isImageBearingDrawable(drawable)) {
+                            continue
+                        }
+                        val bounds = drawable.bounds
+                        if (hasActiveLegacyTransform || bounds.isEmpty) {
+                            if (!clipRect.isEmpty) {
+                                out.add(Rect(clipRect))
+                            }
+                        } else {
+                            val mapped = mapRectOutward(
+                                matrix = viewMatrix,
+                                left = bounds.left.toFloat(),
+                                top = bounds.top.toFloat(),
+                                right = bounds.right.toFloat(),
+                                bottom = bounds.bottom.toFloat(),
+                            )
+                            if (mapped.intersect(clipRect) && !mapped.isEmpty) {
+                                out.add(mapped)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val childCount = overlayGroup.childCount
+        for (i in 0 until childCount) {
+            val child = overlayGroup.getChildAt(i) ?: continue
+            val childMatrix = Matrix(viewMatrix)
+            childMatrix.preTranslate(child.left.toFloat(), child.top.toFloat())
+            val localMatrix = child.matrix
+            if (localMatrix != null && !localMatrix.isIdentity) {
+                childMatrix.preConcat(localMatrix)
+            }
+            walk(
+                view = child,
+                viewMatrix = childMatrix,
+                clipRect = clipRect,
+                rootOriginX = rootOriginX,
+                rootOriginY = rootOriginY,
+                config = config,
+                inheritedTag = inheritedTag,
+                hasActiveLegacyTransform = hasActiveLegacyTransform,
+                out = out,
+            )
+        }
+    }
+
+    private val viewOverlayField: Field? by lazy { resolveViewOverlayField() }
+
+    private val overlayViewGroupField: Field? by lazy { resolveOverlayViewGroupField() }
+
+    private val overlayDrawablesField: Field? by lazy { resolveOverlayDrawablesField() }
+
+    @SuppressLint("PrivateApi", "DiscouragedPrivateApi", "SoonBlockedPrivateApi")
+    private fun resolveViewOverlayField(): Field? {
+        return try {
+            View::class.java.getDeclaredField("mOverlay").apply { isAccessible = true }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    @SuppressLint("PrivateApi", "DiscouragedPrivateApi", "SoonBlockedPrivateApi")
+    private fun resolveOverlayViewGroupField(): Field? {
+        return try {
+            ViewOverlay::class.java.getDeclaredField("mOverlayViewGroup").apply { isAccessible = true }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    @SuppressLint("PrivateApi", "DiscouragedPrivateApi", "SoonBlockedPrivateApi")
+    private fun resolveOverlayDrawablesField(): Field? {
+        return try {
+            val overlayViewGroupClass = Class.forName("android.view.ViewOverlay\$OverlayViewGroup")
+            overlayViewGroupClass.getDeclaredField("mDrawables").apply { isAccessible = true }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun readViewOverlay(view: View): ViewOverlay? {
+        val field = viewOverlayField ?: return null
+        return try {
+            field.get(view) as? ViewOverlay
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun readOverlayViewGroup(overlay: ViewOverlay): ViewGroup? {
+        val field = overlayViewGroupField ?: return null
+        return try {
+            field.get(overlay) as? ViewGroup
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    internal fun hasGeometryAffectingLegacyAnimation(animation: Animation?): Boolean {
+        if (animation == null) {
+            return false
+        }
+        if (animation.hasEnded() && !animation.fillAfter) {
+            return false
+        }
+        return containsGeometryAnimation(animation)
+    }
+
+    private fun containsGeometryAnimation(animation: Animation): Boolean {
+        return when (animation) {
+            is AlphaAnimation -> false
+            is AnimationSet -> animation.animations.any { containsGeometryAnimation(it) }
+            else -> true
         }
     }
 

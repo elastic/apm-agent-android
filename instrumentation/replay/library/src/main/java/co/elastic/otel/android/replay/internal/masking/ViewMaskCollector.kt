@@ -558,12 +558,14 @@ internal object ViewMaskCollector {
         // empty, ripple, and framework-allocated overlays would otherwise blank the whole screen.
         val overlayGroup = readOverlayViewGroup(overlay, overlayViewGroupFieldOverride) ?: return
 
-        if (config.maskAllImages && inheritedTag != TagOverride.UNMASK) {
+        val maskOverlayDrawables = inheritedTag == TagOverride.MASK ||
+            (config.maskAllImages && inheritedTag != TagOverride.UNMASK)
+        if (maskOverlayDrawables) {
             val drawables = readOverlayDrawables(overlayGroup, overlayDrawablesFieldOverride)
             if (drawables != null) {
                 for (entry in drawables) {
                     val drawable = entry as? Drawable ?: continue
-                    if (!isImageBearingDrawable(drawable)) {
+                    if (inheritedTag != TagOverride.MASK && !isImageBearingDrawable(drawable)) {
                         continue
                     }
                     val bounds = drawable.bounds

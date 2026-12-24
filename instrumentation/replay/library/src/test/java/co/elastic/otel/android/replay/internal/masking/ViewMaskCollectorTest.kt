@@ -2634,6 +2634,32 @@ class ViewMaskCollectorTest {
     }
 
     @Test
+    fun `explicit MASK tag masks non-image overlay drawables even when maskAllImages is false`() {
+        val context = RuntimeEnvironment.getApplication()
+        val root = FrameLayout(context)
+        val maskedView = View(context)
+        root.addView(maskedView)
+        ElasticSessionReplay.maskView(maskedView)
+        layoutView(root, 0, 0, 300, 200)
+        layoutView(maskedView, 20, 20, 100, 80)
+
+        // Overlay drawable extending past maskedView's own layout bounds (non-image ColorDrawable).
+        val badgeDrawable = ColorDrawable(Color.RED).apply { setBounds(60, 0, 160, 90) }
+        maskedView.overlay.add(badgeDrawable)
+
+        val config = ReplayConfiguration.builder()
+            .setEnabled(true)
+            .setMaskAllImages(false)
+            .setMaskAllText(false)
+            .build()
+
+        val rects = ViewMaskCollector.collect(root, config)
+        // Own bounds (20,20,100,80) plus overlay drawable translated by view origin (80,20,180,110).
+        assertThat(rects).contains(Rect(20, 20, 100, 80))
+        assertThat(rects).contains(Rect(80, 20, 180, 110))
+    }
+
+    @Test
     fun `programmatic keyed mask tag preserves untyped view tag, supports XML android tag fallback, and overrides XML tag`() {
         val context = RuntimeEnvironment.getApplication()
         val root = FrameLayout(context)

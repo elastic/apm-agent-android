@@ -127,8 +127,12 @@ internal object ViewMaskCollector {
         val legacyTransformActive =
             hasActiveLegacyTransform || hasGeometryAffectingLegacyAnimation(viewAnimation)
         val allowsUnclippedChildren = view is ViewGroup && !view.clipChildren
+        // A ViewGroup's own clipChildren only clips each child to that child's own bounds;
+        // whether descendants can paint outside this ViewGroup's bounds depends on whether
+        // this ViewGroup itself was clipped by its parent.
+        val childrenMayExceedOwnBounds = view is ViewGroup && !clippedToOwnBounds
         val hasSize = view.width > 0 && view.height > 0
-        if (!hasSize && !allowsUnclippedChildren) {
+        if (!hasSize && clippedToOwnBounds) {
             return
         }
 
@@ -180,7 +184,7 @@ internal object ViewMaskCollector {
         }
 
         val viewOverlay = readViewOverlay(view)
-        if (selfMaskRect == null && !allowsUnclippedChildren && viewOverlay == null) {
+        if (selfMaskRect == null && !childrenMayExceedOwnBounds && viewOverlay == null) {
             return
         }
 
@@ -209,7 +213,7 @@ internal object ViewMaskCollector {
             if (selfMaskRect != null) {
                 out.add(selfMaskRect)
             }
-            if (!allowsUnclippedChildren) {
+            if (!childrenMayExceedOwnBounds) {
                 return
             }
         }
@@ -222,12 +226,12 @@ internal object ViewMaskCollector {
         }
 
         // 3. maskViewClasses masks unless directly tagged UNMASK (not bypassed by ancestor UNMASK),
-        //    propagates MASK to children when clipChildren=false, and beats unmaskViewClasses.
+        //    propagates MASK to children when descendants can paint outside own bounds, and beats unmaskViewClasses.
         if (matchesMaskClass) {
             if (selfMaskRect != null) {
                 out.add(selfMaskRect)
             }
-            if (!allowsUnclippedChildren) {
+            if (!childrenMayExceedOwnBounds) {
                 return
             }
         }
@@ -294,7 +298,7 @@ internal object ViewMaskCollector {
             when {
                 config.maskAllImages && hasImageBearingDrawable(view) -> {
                     out.add(selfMaskRect)
-                    if (!allowsUnclippedChildren) {
+                    if (!childrenMayExceedOwnBounds) {
                         return
                     }
                 }
@@ -336,7 +340,7 @@ internal object ViewMaskCollector {
         }
 
         if (view is ViewGroup) {
-            val childClip = if (allowsUnclippedChildren || legacyTransformActive) {
+            val childClip = if (!clippedToOwnBounds || legacyTransformActive) {
                 clipRect
             } else {
                 clippedSelfRect ?: return

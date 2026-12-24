@@ -528,9 +528,11 @@ class ViewMaskCollectorTest {
     @Test
     fun `ViewMaskCollector honors unclipped child overflow when clipChildren is false`() {
         val context = RuntimeEnvironment.getApplication()
-        val root = FrameLayout(context)
-        val container = FrameLayout(context).apply {
+        val root = FrameLayout(context).apply {
             clipChildren = false
+        }
+        val container = FrameLayout(context).apply {
+            clipChildren = true
         }
         val overflowingPassword = EditText(context).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
@@ -543,11 +545,12 @@ class ViewMaskCollectorTest {
         // Child extends to x=260, well outside container right=110.
         layoutView(overflowingPassword, 0, 0, 250, 50)
 
+        // root.clipChildren=false leaves container unclipped even though container.clipChildren=true.
         val unclippedRects = ViewMaskCollector.collect(root, ReplayConfiguration.builder().setEnabled(true).build())
         assertThat(unclippedRects).containsExactly(Rect(10, 10, 260, 60))
 
-        // With clipChildren=true, child is clipped to container bounds.
-        container.clipChildren = true
+        // With root.clipChildren=true, root clips container (and its child) to container bounds.
+        root.clipChildren = true
         val clippedRects = ViewMaskCollector.collect(root, ReplayConfiguration.builder().setEnabled(true).build())
         assertThat(clippedRects).containsExactly(Rect(10, 10, 110, 60))
     }
@@ -906,7 +909,9 @@ class ViewMaskCollectorTest {
     @Test
     fun `maskViewClasses matches subclasses, beats unmaskViewClasses and ancestor UNMASK, respects direct UNMASK, and propagates across unclipped ViewGroup`() {
         val context = RuntimeEnvironment.getApplication()
-        val root = FrameLayout(context)
+        val root = FrameLayout(context).apply {
+            clipChildren = false
+        }
 
         val unmaskedAncestor = FrameLayout(context).apply {
             ElasticSessionReplay.unmaskView(this)
@@ -1025,7 +1030,9 @@ class ViewMaskCollectorTest {
     @Test
     fun `inherited MASK stays dominant over directly tagged UNMASK overflowing descendants in Views and Compose`() {
         val context = RuntimeEnvironment.getApplication()
-        val root = FrameLayout(context)
+        val root = FrameLayout(context).apply {
+            clipChildren = false
+        }
 
         val maskedParent = FrameLayout(context).apply {
             clipChildren = false
@@ -2981,6 +2988,94 @@ class ViewMaskCollectorTest {
         val unmaskedTilMasks = ViewMaskCollector.collect(root, ReplayConfiguration.builder().build())
         assertThat(unmaskedTilMasks).doesNotContain(Rect(20, 80, 360, 114))
         assertThat(unmaskedTilMasks).contains(Rect(20, 94, 360, 174))
+    }
+
+    @Test
+    fun `nested container with clipChildren true inside unclipped root masks password painted outside container`() {
+        val context = RuntimeEnvironment.getApplication()
+        val root = FrameLayout(context).apply {
+            clipChildren = false
+            clipToPadding = false
+        }
+        val nestedContainer = FrameLayout(context).apply {
+            clipChildren = true
+            clipToPadding = false
+        }
+        val passwordChild = EditText(context).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            setText("SECRET-9876")
+            textSize = 22f
+            setTextColor(Color.RED)
+            background = null
+        }
+        nestedContainer.addView(passwordChild)
+        root.addView(nestedContainer)
+
+        layoutView(root, 0, 0, 400, 120)
+        layoutView(nestedContainer, 10, 10, 110, 90)
+        // Positioned entirely outside nestedContainer's [10, 10, 110, 90] bounds -> [140, 10, 360, 90] in root.
+        layoutView(passwordChild, 130, 0, 350, 80)
+
+        val bitmap = Bitmap.createBitmap(400, 120, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(Color.WHITE)
+        root.draw(canvas)
+
+        val containerRect = Rect(10, 10, 110, 90)
+        var drawnOutsideContainer = 0
+        for (y in 0 until 120) {
+            for (x in 0 until 400) {
+                if (!containerRect.contains(x, y) && bitmap.getPixel(x, y) != Color.WHITE) {
+                    drawnOutsideContainer++
+                }
+            }
+        }
+        assertThat(drawnOutsideContainer).isGreaterThan(0)
+
+        val config = ReplayConfiguration.builder()
+            .setEnabled(true)
+            .setMaskAllText(false)
+            .setMaskAllInputs(false)
+            .setMaskAllImages(false)
+            .build()
+        val masks = ViewMaskCollector.collect(root, config)
+        assertThat(masks).containsExactly(Rect(140, 10, 360, 90))
+
+        val maskPaint = Paint().apply {
+            color = Color.BLACK
+            style = Paint.Style.FILL
+        }
+        for (rect in masks) {
+            canvas.drawRect(rect, maskPaint)
+        }
+
+        var leakedPixels = 0
+        for (y in 0 until 120) {
+            for (x in 0 until 400) {
+                val px = bitmap.getPixel(x, y)
+                if (px != Color.WHITE && px != Color.BLACK) {
+                    leakedPixels++
+                }
+            }
+        }
+        assertThat(leakedPixels).isEqualTo(0)
+
+        // When root clips its children, Android clips nestedContainer to its own bounds and nothing renders outside.
+        root.clipChildren = true
+        val clippedBitmap = Bitmap.createBitmap(400, 120, Bitmap.Config.ARGB_8888)
+        val clippedCanvas = Canvas(clippedBitmap)
+        clippedCanvas.drawColor(Color.WHITE)
+        root.draw(clippedCanvas)
+        var clippedOutsidePixels = 0
+        for (y in 0 until 120) {
+            for (x in 0 until 400) {
+                if (!containerRect.contains(x, y) && clippedBitmap.getPixel(x, y) != Color.WHITE) {
+                    clippedOutsidePixels++
+                }
+            }
+        }
+        assertThat(clippedOutsidePixels).isEqualTo(0)
+        assertThat(ViewMaskCollector.collect(root, config)).isEmpty()
     }
 
     private fun layoutView(view: View, left: Int, top: Int, right: Int, bottom: Int) {

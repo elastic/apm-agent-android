@@ -233,29 +233,40 @@ internal object ViewMaskCollector {
         }
 
         val effectiveComposeClip = if (clippedToOwnBounds) clippedSelfRect else clipRect
-        if (effectiveComposeClip != null &&
-            !effectiveComposeClip.isEmpty &&
-            view.javaClass.name == ComposeMaskCollector.ANDROID_COMPOSE_VIEW_CLASS
-        ) {
-            val sizeBeforeCompose = out.size
-            ComposeMaskCollector.collect(
-                composeView = view,
-                composeBoundsInRoot = clippedSelfRect ?: effectiveComposeClip,
-                effectiveClipInRoot = effectiveComposeClip,
-                rootOriginX = rootOriginX,
-                rootOriginY = rootOriginY,
-                config = config,
-                initialTag = effectiveTag,
-                out = out,
-            )
-            if (legacyTransformActive && out.size > sizeBeforeCompose) {
-                while (out.size > sizeBeforeCompose) {
-                    out.removeAt(out.lastIndex)
+        if (effectiveComposeClip != null && !effectiveComposeClip.isEmpty) {
+            if (view.javaClass.name == ComposeMaskCollector.ANDROID_COMPOSE_VIEW_CLASS) {
+                val sizeBeforeCompose = out.size
+                try {
+                    ComposeMaskCollector.collect(
+                        composeView = view,
+                        composeBoundsInRoot = clippedSelfRect ?: effectiveComposeClip,
+                        effectiveClipInRoot = effectiveComposeClip,
+                        rootOriginX = rootOriginX,
+                        rootOriginY = rootOriginY,
+                        config = config,
+                        initialTag = effectiveTag,
+                        out = out,
+                    )
+                } catch (_: Throwable) {
+                    // Fail closed if Compose internals or reflection fail to load or execute.
+                    out.add(Rect(effectiveComposeClip))
                 }
-                out.add(effectiveComposeClip)
+                if (legacyTransformActive && out.size > sizeBeforeCompose) {
+                    while (out.size > sizeBeforeCompose) {
+                        out.removeAt(out.lastIndex)
+                    }
+                    out.add(effectiveComposeClip)
+                }
+                // Continue traversing ViewGroup children so native views hosted via Compose AndroidView
+                // (WebView, EditText/password, ImageView, tagged views) are also masked.
+            } else if (view is ViewGroup &&
+                view.childCount > 0 &&
+                isAbstractComposeView(view) &&
+                !hasAndroidComposeViewChild(view)
+            ) {
+                // Fail closed if a future Compose version renames AndroidComposeView inside ComposeView.
+                out.add(Rect(effectiveComposeClip))
             }
-            // Continue traversing ViewGroup children so native views hosted via Compose AndroidView
-            // (WebView, EditText/password, ImageView, tagged views) are also masked.
         }
 
         // 4. Opaque surfaces require a direct UNMASK tag on the view itself so neither an ancestor
@@ -312,6 +323,15 @@ internal object ViewMaskCollector {
                         return
                     }
                 }
+            }
+            if (view is ViewGroup && config.maskAllText && isTextInputLayout(view)) {
+                computeTextInputLayoutHintRect(
+                    view = view,
+                    viewMatrix = viewMatrix,
+                    clipRect = clipRect,
+                    clippedSelfRect = clippedSelfRect ?: selfMaskRect,
+                    legacyTransformActive = legacyTransformActive,
+                )?.let { out.add(it) }
             }
         }
 
@@ -597,7 +617,19 @@ internal object ViewMaskCollector {
 
     private val transitioningViewsField: Field? by lazy { resolveTransitioningViewsField() }
 
+    private class TextInputLayoutMethods(
+        val isHintEnabled: Method?,
+        val getHint: Method?,
+        val getEditText: Method?,
+    )
+
     private val switchLabelGettersCache = ConcurrentHashMap<Class<*>, Pair<Method?, Method?>>()
+
+    private val abstractComposeViewClassCache = ConcurrentHashMap<Class<*>, Boolean>()
+
+    private val textInputLayoutClassCache = ConcurrentHashMap<Class<*>, Boolean>()
+
+    private val textInputLayoutMethodsCache = ConcurrentHashMap<Class<*>, TextInputLayoutMethods>()
 
     @SuppressLint("PrivateApi", "DiscouragedPrivateApi", "SoonBlockedPrivateApi")
     private fun resolveViewOverlayField(): Field? {
@@ -980,6 +1012,150 @@ internal object ViewMaskCollector {
 
     private const val MAX_DRAWABLE_DEPTH = 6
     private const val ANIMATED_IMAGE_DRAWABLE_CLASS = "android.graphics.drawable.AnimatedImageDrawable"
+    internal const val TEXT_INPUT_LAYOUT_CLASS = "com.google.android.material.textfield.TextInputLayout"
+
+    private fun isAbstractComposeView(view: View): Boolean {
+        val cls = view.javaClass
+        abstractComposeViewClassCache[cls]?.let { return it }
+        val match = hasSuperclassNamed(cls, ComposeMaskCollector.ABSTRACT_COMPOSE_VIEW_CLASS)
+        abstractComposeViewClassCache.putIfAbsent(cls, match)
+        return match
+    }
+
+    private fun hasAndroidComposeViewChild(parent: ViewGroup): Boolean {
+        for (i in 0 until parent.childCount) {
+            if (parent.getChildAt(i)?.javaClass?.name == ComposeMaskCollector.ANDROID_COMPOSE_VIEW_CLASS) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun isTextInputLayout(view: View): Boolean {
+        val cls = view.javaClass
+        textInputLayoutClassCache[cls]?.let { return it }
+        val match = hasSuperclassNamed(cls, TEXT_INPUT_LAYOUT_CLASS)
+        textInputLayoutClassCache.putIfAbsent(cls, match)
+        return match
+    }
+
+    private fun hasSuperclassNamed(cls: Class<*>, targetName: String): Boolean {
+        var current: Class<*>? = cls
+        while (current != null && current != Any::class.java) {
+            if (current.name == targetName) {
+                return true
+            }
+            current = current.superclass
+        }
+        return false
+    }
+
+    private fun resolveTextInputLayoutMethods(cls: Class<*>): TextInputLayoutMethods {
+        textInputLayoutMethodsCache[cls]?.let { return it }
+        val methods = TextInputLayoutMethods(
+            isHintEnabled = try {
+                cls.getMethod("isHintEnabled")
+            } catch (_: Throwable) {
+                null
+            },
+            getHint = try {
+                cls.getMethod("getHint")
+            } catch (_: Throwable) {
+                null
+            },
+            getEditText = try {
+                cls.getMethod("getEditText")
+            } catch (_: Throwable) {
+                null
+            },
+        )
+        return textInputLayoutMethodsCache.putIfAbsent(cls, methods) ?: methods
+    }
+
+    private fun hasVisibleTextInputLayoutHint(view: ViewGroup): Boolean {
+        val methods = resolveTextInputLayoutMethods(view.javaClass)
+        val hintEnabled = try {
+            methods.isHintEnabled?.invoke(view) as? Boolean
+        } catch (_: Throwable) {
+            null
+        }
+        if (hintEnabled == false) {
+            return false
+        }
+        val getHint = methods.getHint ?: return true
+        return try {
+            val hint = getHint.invoke(view) as? CharSequence
+            hint != null && hint.isNotBlank()
+        } catch (_: Throwable) {
+            true
+        }
+    }
+
+    /**
+     * Masks Material TextInputLayout's floating hint region (drawn directly onto TextInputLayout's
+     * own Canvas by CollapsingTextHelper above/across the top of its child EditText) without
+     * extending beyond TextInputLayout's own bounds into unrelated siblings.
+     */
+    private fun computeTextInputLayoutHintRect(
+        view: ViewGroup,
+        viewMatrix: Matrix,
+        clipRect: Rect,
+        clippedSelfRect: Rect,
+        legacyTransformActive: Boolean,
+    ): Rect? {
+        if (!hasVisibleTextInputLayoutHint(view)) {
+            return null
+        }
+        if (legacyTransformActive) {
+            return Rect(clippedSelfRect)
+        }
+        val methods = resolveTextInputLayoutMethods(view.javaClass)
+        val editText = try {
+            methods.getEditText?.invoke(view) as? EditText
+        } catch (_: Throwable) {
+            null
+        }
+        val hintBottom = if (editText != null && editText.height > 0) {
+            val editTextTop = computeTopOffsetRelativeToAncestor(editText, view)
+            if (editTextTop != null) {
+                val bandBottom = (editTextTop + editText.paddingTop)
+                    .coerceIn(editTextTop, view.height)
+                if (bandBottom > 0) {
+                    bandBottom
+                } else {
+                    (editTextTop + editText.height).coerceAtMost(view.height)
+                }
+            } else {
+                view.height
+            }
+        } else {
+            view.height
+        }
+        if (hintBottom <= 0) {
+            return null
+        }
+        val mapped = mapRectOutward(
+            matrix = viewMatrix,
+            left = 0f,
+            top = 0f,
+            right = view.width.toFloat(),
+            bottom = hintBottom.toFloat(),
+        )
+        return if (mapped.intersect(clipRect) && !mapped.isEmpty) mapped else null
+    }
+
+    private fun computeTopOffsetRelativeToAncestor(descendant: View, ancestor: ViewGroup): Int? {
+        var top = 0
+        var current: View? = descendant
+        var depth = 0
+        while (current != null && current !== ancestor && depth < 16) {
+            val parent = current.parent as? ViewGroup ?: return null
+            top += current.top - parent.scrollY
+            current = parent
+            depth++
+        }
+        return if (current === ancestor) top else null
+    }
 
     private fun mapRectOutward(
         matrix: Matrix,

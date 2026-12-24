@@ -42,6 +42,7 @@ import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.layout.AlignmentLine
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.semantics.AccessibilityAction
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsConfiguration
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -2707,13 +2708,279 @@ class ViewMaskCollectorTest {
     }
 
     @Test
-    fun `consumer-rules keeps CompoundButton getTextOn and getTextOff getters for minified releases`() {
+    fun `consumer-rules keeps CompoundButton and TextInputLayout getters for minified releases`() {
         val rulesFile = java.io.File("consumer-rules.pro").takeIf { it.exists() }
             ?: java.io.File("instrumentation/replay/library/consumer-rules.pro")
         val content = rulesFile.readText()
         assertThat(content).contains("extends android.widget.CompoundButton")
         assertThat(content).contains("getTextOn()")
         assertThat(content).contains("getTextOff()")
+        assertThat(content).contains("com.google.android.material.textfield.TextInputLayout")
+        assertThat(content).contains("isHintEnabled()")
+        assertThat(content).contains("getHint()")
+        assertThat(content).contains("getEditText()")
+    }
+
+    @Test
+    fun `ComposeMaskCollector masks Role Image and ContentDescription via public Semantics without private modifiers`() {
+        val imageRoleNode = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(10f, 10f, 90f, 90f),
+            semantics = SemanticsConfiguration().apply {
+                set(SemanticsProperties.Role, Role.Image)
+                set(SemanticsProperties.ContentDescription, listOf("User avatar"))
+            },
+        )
+        val contentDescNode = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(10f, 110f, 220f, 150f),
+            semantics = SemanticsConfiguration().apply {
+                set(SemanticsProperties.ContentDescription, listOf("Account balance $4,200"))
+            },
+        )
+        val blankDescNode = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(10f, 160f, 220f, 190f),
+            semantics = SemanticsConfiguration().apply {
+                set(SemanticsProperties.ContentDescription, listOf("   "))
+            },
+        )
+        val unmaskedDescNode = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(10f, 200f, 220f, 240f),
+            semantics = SemanticsConfiguration().apply {
+                set(SemanticsProperties.TestTag, ElasticSessionReplay.UNMASK_VIEW_TAG)
+                set(SemanticsProperties.ContentDescription, listOf("Public status"))
+            },
+        )
+        val root = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(0f, 0f, 300f, 300f),
+            semantics = SemanticsConfiguration(),
+            children = listOf(imageRoleNode, contentDescNode, blankDescNode, unmaskedDescNode),
+        )
+        val clip = Rect(0, 0, 300, 300)
+
+        // Images-only config masks Role.Image and non-image ContentDescription via Semantics alone.
+        val imagesOnlyOut = mutableListOf<Rect>()
+        ComposeMaskCollector.walkNode(
+            node = root,
+            clipRect = clip,
+            rootOriginX = 0,
+            rootOriginY = 0,
+            config = ReplayConfiguration.builder()
+                .setMaskAllText(false)
+                .setMaskAllInputs(false)
+                .setMaskAllImages(true)
+                .build(),
+            inheritedTag = ViewMaskCollector.TagOverride.NONE,
+            out = imagesOnlyOut,
+        )
+        assertThat(imagesOnlyOut).containsExactlyInAnyOrder(
+            Rect(10, 10, 90, 90),
+            Rect(10, 110, 220, 150),
+        )
+
+        // Text-only config does NOT misclassify Role.Image (even with ContentDescription) as text,
+        // while still masking non-image ContentDescription nodes.
+        val textOnlyOut = mutableListOf<Rect>()
+        ComposeMaskCollector.walkNode(
+            node = root,
+            clipRect = clip,
+            rootOriginX = 0,
+            rootOriginY = 0,
+            config = ReplayConfiguration.builder()
+                .setMaskAllText(true)
+                .setMaskAllInputs(false)
+                .setMaskAllImages(false)
+                .build(),
+            inheritedTag = ViewMaskCollector.TagOverride.NONE,
+            out = textOnlyOut,
+        )
+        assertThat(textOnlyOut).containsExactly(Rect(10, 110, 220, 150))
+
+        // Disabling both maskAllText and maskAllImages unmasks both Semantics nodes.
+        val noneOut = mutableListOf<Rect>()
+        ComposeMaskCollector.walkNode(
+            node = root,
+            clipRect = clip,
+            rootOriginX = 0,
+            rootOriginY = 0,
+            config = ReplayConfiguration.builder()
+                .setMaskAllText(false)
+                .setMaskAllInputs(false)
+                .setMaskAllImages(false)
+                .build(),
+            inheritedTag = ViewMaskCollector.TagOverride.NONE,
+            out = noneOut,
+        )
+        assertThat(noneOut).isEmpty()
+    }
+
+    @Test
+    fun `ComposeMaskCollector fails closed to full AndroidComposeView bounds on reflection errors even inside UNMASK`() {
+        val context = RuntimeEnvironment.getApplication()
+        val bounds = Rect(12, 24, 312, 424)
+
+        val throwingRootView = object : View(context) {
+            @Suppress("unused")
+            fun getRoot(): Any {
+                throw IllegalStateException("Compose internals changed")
+            }
+        }
+        val nullRootView = object : View(context) {
+            @Suppress("unused")
+            fun getRoot(): Any? = null
+        }
+
+        val throwingOut = mutableListOf<Rect>()
+        ComposeMaskCollector.collect(
+            composeView = throwingRootView,
+            composeBoundsInRoot = bounds,
+            rootOriginX = 0,
+            rootOriginY = 0,
+            config = ReplayConfiguration.builder()
+                .setMaskAllText(false)
+                .setMaskAllImages(false)
+                .setMaskAllInputs(false)
+                .build(),
+            out = throwingOut,
+            initialTag = ViewMaskCollector.TagOverride.UNMASK,
+        )
+        assertThat(throwingOut).containsExactly(bounds)
+
+        val nullOut = mutableListOf<Rect>()
+        ComposeMaskCollector.collect(
+            composeView = nullRootView,
+            composeBoundsInRoot = bounds,
+            rootOriginX = 0,
+            rootOriginY = 0,
+            config = ReplayConfiguration.builder().build(),
+            out = nullOut,
+            initialTag = ViewMaskCollector.TagOverride.UNMASK,
+        )
+        assertThat(nullOut).containsExactly(bounds)
+
+        // AbstractComposeView hosting an unrecognized child (e.g. renamed AndroidComposeView)
+        // must also fail closed to the ComposeView bounds.
+        val root = FrameLayout(context)
+        val futureComposeHost = object : androidx.compose.ui.platform.AbstractComposeView(context) {
+            @androidx.compose.runtime.Composable
+            override fun Content() = Unit
+
+            fun attachRenamedChild(child: View) {
+                val field = androidx.compose.ui.platform.AbstractComposeView::class.java
+                    .getDeclaredField("creatingComposition")
+                    .apply { isAccessible = true }
+                field.setBoolean(this, true)
+                try {
+                    super.addView(child, LayoutParams(200, 120))
+                } finally {
+                    field.setBoolean(this, false)
+                }
+            }
+        }
+        val unknownRoot = View(context)
+        futureComposeHost.attachRenamedChild(unknownRoot)
+        root.addView(futureComposeHost)
+        root.layout(0, 0, 300, 200)
+        futureComposeHost.layout(20, 30, 220, 150)
+        unknownRoot.layout(0, 0, 200, 120)
+
+        val hostMasks = ViewMaskCollector.collect(root, ReplayConfiguration.builder().build())
+        assertThat(hostMasks).contains(Rect(20, 30, 220, 150))
+    }
+
+    @Test
+    fun `ViewMaskCollector masks Material TextInputLayout collapsed floating hint without leaking sliver or over-masking siblings`() {
+        val context = RuntimeEnvironment.getApplication()
+        val root = FrameLayout(context)
+
+        // Unrelated sibling positioned directly above TextInputLayout.
+        val siblingAbove = View(context).apply {
+            setBackgroundColor(Color.GREEN)
+        }
+        val til = com.google.android.material.textfield.TextInputLayout(context).apply {
+            setHint("Email")
+            setHintEnabled(true)
+        }
+        val editText = EditText(context).apply {
+            setText("demo@demo.com")
+            setPadding(16, 20, 16, 16)
+        }
+        til.attachEditText(editText, labelMarginTopPx = 14)
+
+        root.addView(siblingAbove)
+        root.addView(til)
+
+        layoutView(root, 0, 0, 400, 300)
+        layoutView(siblingAbove, 20, 20, 360, 70)
+        layoutView(til, 20, 80, 360, 180)
+        val inputFrame = til.getChildAt(0) as FrameLayout
+        layoutView(inputFrame, 0, 14, 340, 94)
+        layoutView(editText, 0, 0, 340, 80)
+
+        val bitmap = Bitmap.createBitmap(400, 300, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(Color.WHITE)
+        root.draw(canvas)
+
+        // Confirm the collapsed floating hint actually painted red pixels above EditText's top (y = 80..94).
+        var sliverPixelsBefore = 0
+        for (y in 80 until 94) {
+            for (x in 20 until 360) {
+                if (bitmap.getPixel(x, y) == Color.RED) {
+                    sliverPixelsBefore++
+                }
+            }
+        }
+        assertThat(sliverPixelsBefore).isGreaterThan(0)
+
+        val masks = ViewMaskCollector.collect(root, ReplayConfiguration.builder().build())
+        // Floating hint band covers top of TextInputLayout [20, 80, 360, 114] (14px margin + 20px EditText paddingTop)
+        // and does not intersect siblingAbove [20, 20, 360, 70].
+        assertThat(masks).contains(Rect(20, 80, 360, 114))
+        assertThat(masks).noneMatch { Rect.intersects(it, Rect(20, 20, 360, 70)) }
+
+        val maskPaint = Paint().apply {
+            color = Color.BLACK
+            style = Paint.Style.FILL
+        }
+        for (rect in masks) {
+            canvas.drawRect(rect, maskPaint)
+        }
+
+        // Zero red floating-hint sliver pixels remain anywhere in TextInputLayout,
+        // and siblingAbove remains completely untouched (green).
+        var leakedHintPixels = 0
+        for (y in 80 until 180) {
+            for (x in 20 until 360) {
+                if (bitmap.getPixel(x, y) == Color.RED) {
+                    leakedHintPixels++
+                }
+            }
+        }
+        assertThat(leakedHintPixels).isEqualTo(0)
+        assertThat(bitmap.getPixel(100, 45)).isEqualTo(Color.GREEN)
+
+        // No extra floating-hint mask when maskAllText=false, hintEnabled=false, hint is blank, or UNMASKed.
+        val noTextMasks = ViewMaskCollector.collect(
+            root,
+            ReplayConfiguration.builder().setMaskAllText(false).setMaskAllInputs(true).build(),
+        )
+        assertThat(noTextMasks).doesNotContain(Rect(20, 80, 360, 114))
+
+        til.setHintEnabled(false)
+        assertThat(ViewMaskCollector.collect(root, ReplayConfiguration.builder().build()))
+            .doesNotContain(Rect(20, 80, 360, 114))
+
+        til.setHintEnabled(true)
+        til.setHint("   ")
+        assertThat(ViewMaskCollector.collect(root, ReplayConfiguration.builder().build()))
+            .doesNotContain(Rect(20, 80, 360, 114))
+
+        // UNMASK on TextInputLayout skips the hint label while still protecting a password EditText child.
+        til.setHint("Password")
+        editText.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        ElasticSessionReplay.unmaskView(til)
+        val unmaskedTilMasks = ViewMaskCollector.collect(root, ReplayConfiguration.builder().build())
+        assertThat(unmaskedTilMasks).doesNotContain(Rect(20, 80, 360, 114))
+        assertThat(unmaskedTilMasks).contains(Rect(20, 94, 360, 174))
     }
 
     private fun layoutView(view: View, left: Int, top: Int, right: Int, bottom: Int) {

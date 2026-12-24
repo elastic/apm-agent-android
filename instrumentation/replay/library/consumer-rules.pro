@@ -1,6 +1,8 @@
 # Keep reflection targets used for optional Jetpack Compose fail-closed masking.
 -dontwarn androidx.compose.ui.**
 -dontwarn androidx.fragment.app.**
+-dontwarn com.google.android.material.**
+-keepnames class androidx.compose.ui.platform.AbstractComposeView
 -keepnames class androidx.compose.ui.platform.AndroidComposeView
 -keepclassmembers class androidx.compose.ui.platform.AndroidComposeView {
     *** getRoot(...);
@@ -43,4 +45,11 @@
 -keepclassmembers class * extends android.widget.CompoundButton {
     public java.lang.CharSequence getTextOn();
     public java.lang.CharSequence getTextOff();
+}
+# Keep Material TextInputLayout floating hint getters inspected via reflection for text masking.
+-keepnames class com.google.android.material.textfield.TextInputLayout
+-keepclassmembers class com.google.android.material.textfield.TextInputLayout {
+    public boolean isHintEnabled();
+    public java.lang.CharSequence getHint();
+    public android.widget.EditText getEditText();
 }

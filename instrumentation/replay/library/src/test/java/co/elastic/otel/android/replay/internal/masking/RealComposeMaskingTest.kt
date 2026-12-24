@@ -45,7 +45,12 @@ import androidx.compose.ui.layout.LayoutInfo
 import androidx.compose.ui.layout.ModifierInfo
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsConfiguration
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
@@ -687,6 +692,72 @@ class RealComposeMaskingTest {
         }
         assertThat(zeroAlphaResult.paintedPixelsBeforeMask).isEqualTo(0)
         assertThat(zeroAlphaResult.leakedPixelsAfterMask).isEqualTo(0)
+    }
+
+    @Test
+    fun `Compose public Semantics Role Image and ContentDescription mask custom-drawn composables without private modifiers`() {
+        val roleImageResult = renderAndMaskCompose(
+            widthPx = 200,
+            heightPx = 120,
+            config = ReplayConfiguration.builder()
+                .setMaskAllText(false)
+                .setMaskAllInputs(false)
+                .setMaskAllImages(true)
+                .build(),
+        ) { composer, _ ->
+            composeBox(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(20.dp),
+                composer = composer,
+            ) { c, _ ->
+                composeBox(
+                    modifier = Modifier
+                        .size(80.dp)
+                        .semantics {
+                            role = Role.Image
+                            contentDescription = "Profile photo"
+                        }
+                        .drawBehind {
+                            drawRect(androidx.compose.ui.graphics.Color.Red)
+                        },
+                    composer = c,
+                ) { _, _ -> }
+            }
+        }
+        assertThat(roleImageResult.paintedPixelsBeforeMask).isGreaterThan(0)
+        assertThat(roleImageResult.leakedPixelsAfterMask).isEqualTo(0)
+
+        val contentDescResult = renderAndMaskCompose(
+            widthPx = 200,
+            heightPx = 120,
+            config = ReplayConfiguration.builder()
+                .setMaskAllText(true)
+                .setMaskAllInputs(false)
+                .setMaskAllImages(false)
+                .build(),
+        ) { composer, _ ->
+            composeBox(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(20.dp),
+                composer = composer,
+            ) { c, _ ->
+                composeBox(
+                    modifier = Modifier
+                        .size(100.dp, 40.dp)
+                        .semantics {
+                            contentDescription = "Balance $9,876.54"
+                        }
+                        .drawBehind {
+                            drawRect(androidx.compose.ui.graphics.Color.Blue)
+                        },
+                    composer = c,
+                ) { _, _ -> }
+            }
+        }
+        assertThat(contentDescResult.paintedPixelsBeforeMask).isGreaterThan(0)
+        assertThat(contentDescResult.leakedPixelsAfterMask).isEqualTo(0)
     }
 
     private data class ComposeMaskRenderResult(

@@ -29,9 +29,11 @@ import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.LayoutInfo
 import androidx.compose.ui.layout.ModifierInfo
 import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsConfiguration
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.SemanticsPropertyKey
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextLayoutResult
@@ -55,6 +57,8 @@ internal object ComposeMaskCollector {
 
     const val ANDROID_COMPOSE_VIEW_CLASS = "androidx.compose.ui.platform.AndroidComposeView"
 
+    const val ABSTRACT_COMPOSE_VIEW_CLASS = "androidx.compose.ui.platform.AbstractComposeView"
+
     private class ReflectionMismatchException(message: String) : RuntimeException(message)
 
     private class CachedMethod(val method: Method?)
@@ -64,6 +68,14 @@ internal object ComposeMaskCollector {
     private val methodCache = ConcurrentHashMap<Class<*>, ConcurrentHashMap<String, CachedMethod>>()
 
     private val fieldCache = ConcurrentHashMap<Class<*>, ConcurrentHashMap<String, CachedField>>()
+
+    private val inputTextProperty: SemanticsPropertyKey<AnnotatedString>? by lazy {
+        try {
+            SemanticsProperties.InputText
+        } catch (_: Throwable) {
+            null
+        }
+    }
 
     /**
      * Collects mask rectangles for an `AndroidComposeView` in root-view coordinates.
@@ -174,18 +186,19 @@ internal object ComposeMaskCollector {
             return
         }
 
+        // Primary masking spine: public Compose Semantics. Private modifier inspection runs as an
+        // additive precision layer for unsemantic Painter/Text modifiers and paint-outset bounds.
+        val maskBySemantics = nodeTag != ViewMaskCollector.TagOverride.UNMASK &&
+            shouldMaskSemantics(semantics, config)
         val modifierFlags = if (nodeTag == ViewMaskCollector.TagOverride.UNMASK) {
             null
         } else {
             inspectModifiers(node, layoutInfo)
         }
-        val shouldMask = if (modifierFlags == null) {
-            false
-        } else {
-            shouldMaskSemantics(semantics, config) ||
-                (config.maskAllText && modifierFlags.hasTextModifier) ||
-                (config.maskAllImages && modifierFlags.hasImagePainter)
-        }
+        val shouldMask = maskBySemantics ||
+            (modifierFlags != null &&
+                ((config.maskAllText && modifierFlags.hasTextModifier) ||
+                    (config.maskAllImages && modifierFlags.hasImagePainter)))
 
         if (shouldMask) {
             val maskRect = expandForTextPaintBounds(
@@ -317,9 +330,7 @@ internal object ComposeMaskCollector {
         rootOriginY: Int,
     ): Rect? {
         val hasTextSemantics = semantics != null &&
-            (semantics.contains(SemanticsProperties.Text) ||
-                semantics.contains(SemanticsProperties.EditableText) ||
-                semantics.contains(SemanticsProperties.InputText))
+            (semantics.contains(SemanticsProperties.Text) || hasEditableTextSemantics(semantics))
         val hasText = hasTextSemantics || modifierFlags?.hasTextModifier == true
         if (!hasText) {
             return baseRect
@@ -560,7 +571,8 @@ internal object ComposeMaskCollector {
         if (semantics.getOrNull(SemanticsProperties.EditableText)?.hasActivePaintOutset() == true) {
             return true
         }
-        return semantics.getOrNull(SemanticsProperties.InputText)?.hasActivePaintOutset() == true
+        val inputKey = inputTextProperty
+        return inputKey != null && semantics.getOrNull(inputKey)?.hasActivePaintOutset() == true
     }
 
     private fun AnnotatedString.hasActivePaintOutset(): Boolean =
@@ -622,7 +634,15 @@ internal object ComposeMaskCollector {
     private fun isPasswordSemantics(semantics: SemanticsConfiguration?): Boolean =
         semantics != null && semantics.contains(SemanticsProperties.Password)
 
-    private fun shouldMaskSemantics(
+    private fun hasEditableTextSemantics(semantics: SemanticsConfiguration): Boolean {
+        if (semantics.contains(SemanticsProperties.EditableText)) {
+            return true
+        }
+        val inputKey = inputTextProperty
+        return inputKey != null && semantics.contains(inputKey)
+    }
+
+    internal fun shouldMaskSemantics(
         semantics: SemanticsConfiguration?,
         config: ReplayConfiguration,
     ): Boolean {
@@ -639,14 +659,21 @@ internal object ComposeMaskCollector {
         ) {
             return true
         }
-        if ((config.maskAllInputs || config.maskAllText) &&
-            (semantics.contains(SemanticsProperties.EditableText) ||
-                semantics.contains(SemanticsProperties.InputText))
-        ) {
+        if ((config.maskAllInputs || config.maskAllText) && hasEditableTextSemantics(semantics)) {
             return true
         }
         if (config.maskAllText && semantics.contains(SemanticsProperties.Text)) {
             return true
+        }
+        val role = semantics.getOrNull(SemanticsProperties.Role)
+        if (config.maskAllImages && role == Role.Image) {
+            return true
+        }
+        if (role != Role.Image && (config.maskAllText || config.maskAllImages)) {
+            val contentDescriptions = semantics.getOrNull(SemanticsProperties.ContentDescription)
+            if (!contentDescriptions.isNullOrEmpty() && contentDescriptions.any { it.isNotBlank() }) {
+                return true
+            }
         }
         return false
     }

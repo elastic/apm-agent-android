@@ -20,6 +20,7 @@ package co.elastic.otel.android.replay.internal
 
 import android.app.Application
 import co.elastic.otel.android.api.ElasticOtelAgent
+import co.elastic.otel.android.instrumentation.internal.AgentClock
 import co.elastic.otel.android.instrumentation.internal.Instrumentation
 import co.elastic.otel.android.instrumentation.internal.SessionObserver
 import co.elastic.otel.android.instrumentation.replay.BuildConfig
@@ -37,10 +38,12 @@ class ReplayInstrumentation : Instrumentation {
         application: Application,
         agent: ElasticOtelAgent,
     ): Instrumentation.Installation {
+        val agentClock = agent as? AgentClock
         val controller = ReplayController(
             application = application,
             openTelemetry = agent.getOpenTelemetry(),
             sessionObserver = agent as? SessionObserver,
+            clockMs = { agentClock?.currentTimeMillis() ?: System.currentTimeMillis() },
         )
         ElasticSessionReplay.attachController(controller)
 

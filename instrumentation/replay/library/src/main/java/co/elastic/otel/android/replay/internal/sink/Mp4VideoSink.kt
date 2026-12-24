@@ -65,6 +65,8 @@ internal class Mp4VideoSink(
     private var sequence: Long = 0L
 
     private var activeEncoder: VideoSegmentEncoder? = null
+    private var activeInputWidth: Int = 0
+    private var activeInputHeight: Int = 0
     private var videoStartMs: Long = 0L
     private var videoOpenClockMs: Long = 0L
     private var lastFrameMs: Long = 0L
@@ -73,9 +75,11 @@ internal class Mp4VideoSink(
     private var lastScreenName: String? = null
     private var lastFrameBitmap: Bitmap? = null
     private var encoderSeededFromStaticRotation: Boolean = false
+    private var encoderRetryAttempts: Int = 0
     private var warnedApiFloor: Boolean = false
 
     private val rotationRunnable = Runnable { onSegmentTimerFired() }
+    private val encoderRetryRunnable = Runnable { onEncoderRetryFired() }
 
     override fun startSegment(sessionId: String?, segmentId: String) {
         flush()
@@ -100,7 +104,7 @@ internal class Mp4VideoSink(
             val width = frame.bitmap.width
             val height = frame.bitmap.height
             val current = activeEncoder
-            if (current != null && (current.width != width || current.height != height)) {
+            if (current != null && (activeInputWidth != width || activeInputHeight != height)) {
                 val retained = lastFrameBitmap
                 if (retained != null && !retained.isRecycled && frame.timestampMs > lastFrameMs) {
                     val tailPtsUs = ((frame.timestampMs - videoStartMs).coerceAtLeast(0L)) * 1000L
@@ -115,7 +119,12 @@ internal class Mp4VideoSink(
                 }
             }
 
-            val encoder = activeEncoder ?: openEncoder(width, height, frame.timestampMs) ?: return
+            val encoder = activeEncoder ?: openEncoder(width, height, frame.timestampMs) ?: run {
+                lastScreenName = frame.screenName
+                retainLastFrameBitmap(frame.bitmap)
+                scheduleEncoderRetry()
+                return
+            }
             val ptsUs = ((frame.timestampMs - videoStartMs).coerceAtLeast(0L)) * 1000L
             encodeFrameTracked(encoder, frame.bitmap, ptsUs)
             encoderSeededFromStaticRotation = false
@@ -140,10 +149,12 @@ internal class Mp4VideoSink(
     }
 
     override fun flush() {
+        cancelPendingEncoderRetry(releaseRetained = activeEncoder == null)
         finalizeWithStaticTail(minimumEndMs = null)
     }
 
     override fun close() {
+        cancelPendingEncoderRetry(releaseRetained = activeEncoder == null)
         finalizeWithStaticTail(minimumEndMs = null)
     }
 
@@ -199,8 +210,55 @@ internal class Mp4VideoSink(
         if (nextEncoder != null) {
             encodeFrameTracked(nextEncoder, retained, 0L)
             encoderSeededFromStaticRotation = true
-        } else {
+        } else if (!scheduleEncoderRetry()) {
             releaseLastFrameBitmap()
+        }
+    }
+
+    private fun scheduleEncoderRetry(): Boolean {
+        val handler = scheduler ?: return false
+        if (segmentId.isEmpty() || encoderRetryAttempts >= MAX_ENCODER_OPEN_RETRIES) {
+            releaseLastFrameBitmap()
+            return false
+        }
+        val delayMs = ENCODER_RETRY_BASE_DELAY_MS shl encoderRetryAttempts
+        encoderRetryAttempts++
+        handler.removeCallbacks(encoderRetryRunnable)
+        if (!handler.postDelayed(encoderRetryRunnable, delayMs)) {
+            releaseLastFrameBitmap()
+            return false
+        }
+        return true
+    }
+
+    private fun cancelPendingEncoderRetry(releaseRetained: Boolean) {
+        scheduler?.removeCallbacks(encoderRetryRunnable)
+        encoderRetryAttempts = 0
+        if (releaseRetained) {
+            releaseLastFrameBitmap()
+        }
+    }
+
+    private fun onEncoderRetryFired() {
+        if (activeEncoder != null || segmentId.isEmpty()) {
+            return
+        }
+        val retained = lastFrameBitmap
+        if (retained == null || retained.isRecycled) {
+            releaseLastFrameBitmap()
+            return
+        }
+        val nextEncoder = openEncoder(retained.width, retained.height, clockMs())
+        if (nextEncoder != null) {
+            try {
+                encodeFrameTracked(nextEncoder, retained, 0L)
+                encoderSeededFromStaticRotation = true
+            } catch (t: Throwable) {
+                logger.debug("Failed to seed retried H.264 encoder", t)
+                discardActiveVideo()
+            }
+        } else {
+            scheduleEncoderRetry()
         }
     }
 
@@ -237,6 +295,10 @@ internal class Mp4VideoSink(
                 bitRate = config.videoBitRate,
             )
             activeEncoder = encoder
+            activeInputWidth = width
+            activeInputHeight = height
+            encoderRetryAttempts = 0
+            scheduler?.removeCallbacks(encoderRetryRunnable)
             videoStartMs = startTimestampMs
             videoOpenClockMs = clockMs()
             lastFrameMs = startTimestampMs
@@ -295,6 +357,8 @@ internal class Mp4VideoSink(
             return
         }
         activeEncoder = null
+        activeInputWidth = 0
+        activeInputHeight = 0
         val outputFile = encoder.outputFile
         val startMs = videoStartMs
         val endMs = lastFrameMs.coerceAtLeast(startMs)
@@ -349,7 +413,11 @@ internal class Mp4VideoSink(
 
     private fun discardActiveVideo() {
         scheduler?.removeCallbacks(rotationRunnable)
+        scheduler?.removeCallbacks(encoderRetryRunnable)
+        encoderRetryAttempts = 0
         encoderSeededFromStaticRotation = false
+        activeInputWidth = 0
+        activeInputHeight = 0
         previousFramePtsUs = -1L
         lastFramePtsUs = -1L
         releaseLastFrameBitmap()
@@ -390,6 +458,8 @@ internal class Mp4VideoSink(
         private const val REPLAY_CACHE_SUBDIR = "elastic-replay"
         private const val MIN_STATIC_FLUSH_REPEAT_MS = 250L
         internal const val TAIL_CLOSER_DELTA_US = 10_000L
+        internal const val MAX_ENCODER_OPEN_RETRIES = 3
+        internal const val ENCODER_RETRY_BASE_DELAY_MS = 1_000L
 
         internal fun buildVideoEnvelopeJson(
             startTimestampMs: Long,

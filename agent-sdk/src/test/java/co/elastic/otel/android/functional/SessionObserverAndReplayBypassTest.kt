@@ -20,6 +20,7 @@ package co.elastic.otel.android.functional
 
 import co.elastic.otel.android.features.diskbuffering.DiskBufferingConfiguration
 import co.elastic.otel.android.features.session.SessionIdGenerator
+import co.elastic.otel.android.instrumentation.internal.AgentClock
 import co.elastic.otel.android.instrumentation.internal.SessionObserver
 import co.elastic.otel.android.internal.api.ManagedElasticOtelAgent
 import co.elastic.otel.android.internal.services.ServiceManager
@@ -225,6 +226,60 @@ class SessionObserverAndReplayBypassTest {
             subscription.close()
             executor.shutdownNow()
         }
+    }
+
+    @Test
+    fun `inline session listeners run atomically before concurrent getSession observes new session id`() {
+        val idleLimitMs = TimeUnit.MINUTES.toMillis(30)
+        val nowMs = AtomicLong(idleLimitMs)
+        val timeProvider = spyk(SystemTimeProvider())
+        every { timeProvider.getCurrentTimeMillis() }.answers { nowMs.get() }
+
+        val idGenerator = mockk<SessionIdGenerator>()
+        every { idGenerator.generate() }.returnsMany("session-inline-1", "session-inline-2")
+
+        val created = initialize(
+            sessionIdGenerator = idGenerator,
+            systemTimeProvider = timeProvider,
+        )
+        agent = created
+
+        val events = CopyOnWriteArrayList<String>()
+        val inlineListener = object : co.elastic.otel.android.internal.features.sessionmanager.SessionManager.Listener {
+            override fun onSessionChanged() = Unit
+            override fun onSessionChanged(sessionId: String?) {
+                events.add("inline:$sessionId")
+            }
+        }
+        val asyncListener = object : co.elastic.otel.android.internal.features.sessionmanager.SessionManager.Listener {
+            override fun onSessionChanged() = Unit
+            override fun onSessionChanged(sessionId: String?) {
+                events.add("async:$sessionId")
+            }
+        }
+        created.features.sessionManager.addInlineListener(inlineListener)
+        created.features.sessionManager.addListener(asyncListener)
+
+        assertThat(created.getCurrentSessionId()).isEqualTo("session-inline-1")
+        nowMs.addAndGet(idleLimitMs + 1_000L)
+        assertThat(created.getCurrentSessionId()).isEqualTo("session-inline-2")
+
+        assertThat(events).containsExactly(
+            "inline:session-inline-1",
+            "async:session-inline-1",
+            "inline:session-inline-2",
+            "async:session-inline-2",
+        )
+    }
+
+    @Test
+    fun `ManagedElasticOtelAgent exposes effective SNTP-adjusted AgentClock`() {
+        val created = initialize()
+        agent = created
+        val agentClock: AgentClock = created
+
+        val expectedMs = created.features.elasticClockManager.getClock().now() / 1_000_000L
+        assertThat(kotlin.math.abs(agentClock.currentTimeMillis() - expectedMs)).isLessThan(1_000L)
     }
 
     private fun initialize(

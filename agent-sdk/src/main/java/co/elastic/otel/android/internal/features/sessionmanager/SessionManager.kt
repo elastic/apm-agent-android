@@ -48,6 +48,7 @@ internal class SessionManager private constructor(
     private val pendingNotifications = LinkedList<String?>()
     private val sessionLock = Any()
     private val notifyLock = Any()
+    private val inlineListeners = CopyOnWriteArrayList<Listener>()
     private val listeners = CopyOnWriteArrayList<Listener>()
 
     companion object {
@@ -128,11 +129,21 @@ internal class SessionManager private constructor(
         }
     }
 
+    /**
+     * Registers a lightweight internal listener invoked under [sessionLock] atomically with
+     * session publication (e.g. sampling policy updates). Must not call back into external
+     * locks that may call [getSession].
+     */
+    internal fun addInlineListener(listener: Listener) {
+        inlineListeners.addIfAbsent(listener)
+    }
+
     internal fun addListener(listener: Listener) {
         listeners.addIfAbsent(listener)
     }
 
     internal fun removeListener(listener: Listener) {
+        inlineListeners.remove(listener)
         listeners.remove(listener)
     }
 
@@ -149,6 +160,9 @@ internal class SessionManager private constructor(
             cachedSessionId.clear()
             cachedSessionIdExpireTime.clear()
             cachedSessionIdIdleTime.clear()
+        }
+        inlineListeners.forEach {
+            it.onSessionChanged(value?.id)
         }
         pendingNotifications.addLast(value?.id)
         return true

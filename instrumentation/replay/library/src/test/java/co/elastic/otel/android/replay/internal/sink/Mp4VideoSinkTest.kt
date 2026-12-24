@@ -816,4 +816,149 @@ class Mp4VideoSinkTest {
         ).isFalse()
         assertThat(stopCalled).isFalse()
     }
+
+    @Test
+    fun `negotiateDimensions satisfies codec alignment and Mp4VideoSink avoids false resize loops`() {
+        // 540x1200 with 16-pixel codec alignment negotiates to 544x1200.
+        assertThat(
+            CleanRoomH264Encoder.negotiateDimensions(
+                requestedWidth = 540,
+                requestedHeight = 1200,
+                widthAlignment = 16,
+                heightAlignment = 16,
+                minWidth = 64,
+                maxWidth = 1920,
+                minHeight = 64,
+                maxHeight = 1920,
+                isSizeSupported = { w, h -> w % 16 == 0 && h % 16 == 0 },
+            ),
+        ).isEqualTo(544 to 1200)
+
+        // When requested size exceeds codec pixel budget, negotiates down while preserving alignment.
+        val (scaledW, scaledH) = CleanRoomH264Encoder.negotiateDimensions(
+            requestedWidth = 1080,
+            requestedHeight = 2400,
+            widthAlignment = 16,
+            heightAlignment = 16,
+            minWidth = 64,
+            maxWidth = 1920,
+            minHeight = 64,
+            maxHeight = 2400,
+            isSizeSupported = { w, h -> w % 16 == 0 && h % 16 == 0 && w * h <= 600_000 },
+        )
+        assertThat(scaledW % 16).isEqualTo(0)
+        assertThat(scaledH % 16).isEqualTo(0)
+        assertThat(scaledW * scaledH).isLessThanOrEqualTo(600_000)
+
+        // Mp4VideoSink must not finalize/reopen on every frame when encoder negotiates 540 -> 544.
+        val exporter = InMemoryLogRecordExporter.create()
+        val otel = OpenTelemetrySdk.builder()
+            .setLoggerProvider(
+                SdkLoggerProvider.builder()
+                    .addLogRecordProcessor(SimpleLogRecordProcessor.create(exporter))
+                    .build(),
+            )
+            .build()
+        val emitter = ReplayLogEmitter.create(otel, maxChunkBytes = 262_144)
+        val createdEncoders = mutableListOf<FakeVideoSegmentEncoder>()
+        val sink = Mp4VideoSink(
+            cacheDir = File(RuntimeEnvironment.getApplication().cacheDir, "mp4-negotiated-size-test"),
+            emitter = emitter,
+            config = ReplayConfiguration.builder().setEnabled(true).setSegmentDurationMs(15_000L).build(),
+            encoderFactory = { file, _, h, _, _ ->
+                // Simulate 16-pixel aligned codec negotiating 540 -> 544.
+                FakeVideoSegmentEncoder(file, width = 544, height = h).also { createdEncoders.add(it) }
+            },
+            apiLevelProvider = { 33 },
+        )
+
+        sink.startSegment("sess-align", "seg-align")
+        sink.onFrame(
+            CapturedFrame(
+                bitmap = Bitmap.createBitmap(540, 1200, Bitmap.Config.ARGB_8888),
+                timestampMs = 1_000L,
+                sourceWidth = 1080,
+                sourceHeight = 2400,
+                screenName = "Main",
+            ),
+        )
+        sink.onFrame(
+            CapturedFrame(
+                bitmap = Bitmap.createBitmap(540, 1200, Bitmap.Config.ARGB_8888),
+                timestampMs = 2_000L,
+                sourceWidth = 1080,
+                sourceHeight = 2400,
+                screenName = "Main",
+            ),
+        )
+        assertThat(createdEncoders).hasSize(1)
+        assertThat(exporter.finishedLogRecordItems).isEmpty()
+
+        sink.flush()
+        assertThat(exporter.finishedLogRecordItems).hasSize(1)
+        val payload = JSONObject(exporter.finishedLogRecordItems.first().bodyValue!!.asString())
+            .getJSONObject("data").getJSONObject("payload")
+        assertThat(payload.getInt("width")).isEqualTo(544)
+        assertThat(payload.getInt("height")).isEqualTo(1200)
+        sink.close()
+    }
+
+    @Test
+    fun `retries transient encoder open failures with bounded backoff so static screens recover`() {
+        val exporter = InMemoryLogRecordExporter.create()
+        val otel = OpenTelemetrySdk.builder()
+            .setLoggerProvider(
+                SdkLoggerProvider.builder()
+                    .addLogRecordProcessor(SimpleLogRecordProcessor.create(exporter))
+                    .build(),
+            )
+            .build()
+        val emitter = ReplayLogEmitter.create(otel, maxChunkBytes = 262_144)
+        val nowMs = AtomicLong(1_000L)
+        var openAttempts = 0
+        val sink = Mp4VideoSink(
+            cacheDir = File(RuntimeEnvironment.getApplication().cacheDir, "mp4-retry-test"),
+            emitter = emitter,
+            config = ReplayConfiguration.builder().setEnabled(true).setSegmentDurationMs(5_000L).build(),
+            encoderFactory = { file, w, h, _, _ ->
+                openAttempts++
+                if (openAttempts <= 2) {
+                    throw IllegalStateException("Transient codec busy #$openAttempts")
+                }
+                FakeVideoSegmentEncoder(file, w, h)
+            },
+            apiLevelProvider = { 33 },
+            scheduler = Handler(Looper.getMainLooper()),
+            clockMs = { nowMs.get() },
+        )
+
+        sink.startSegment("sess-retry", "seg-retry")
+        // Attempt 1 fails transiently during onFrame().
+        sink.onFrame(
+            CapturedFrame(
+                bitmap = Bitmap.createBitmap(180, 320, Bitmap.Config.ARGB_8888),
+                timestampMs = 1_000L,
+                sourceWidth = 360,
+                sourceHeight = 640,
+                screenName = "StaticScreen",
+            ),
+        )
+        assertThat(openAttempts).isEqualTo(1)
+
+        // Retry #1 after 1s also fails (attempt 2).
+        nowMs.set(2_000L)
+        shadowOf(Looper.getMainLooper()).idleFor(1_000L, TimeUnit.MILLISECONDS)
+        assertThat(openAttempts).isEqualTo(2)
+
+        // Retry #2 after 2s succeeds (attempt 3) and seeds the static screen encoder.
+        nowMs.set(4_000L)
+        shadowOf(Looper.getMainLooper()).idleFor(2_000L, TimeUnit.MILLISECONDS)
+        assertThat(openAttempts).isEqualTo(3)
+
+        // Static screen remains unchanged for 5s -> segment timer emits recovered video segment.
+        nowMs.set(9_000L)
+        shadowOf(Looper.getMainLooper()).idleFor(5_000L, TimeUnit.MILLISECONDS)
+        assertThat(exporter.finishedLogRecordItems).hasSize(1)
+        sink.close()
+    }
 }

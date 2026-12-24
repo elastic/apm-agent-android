@@ -633,9 +633,11 @@ class ReplayControllerTest {
     }
 
     @Test
-    fun `WindowWatcher unwatches fallback root view on explicit unwatch and view detach`() {
+    fun `WindowWatcher unwatches fallback root view and notifies onRootRemoved on unwatch and detach`() {
+        val removedRoots = mutableListOf<android.view.View>()
         val watcher = co.elastic.otel.android.replay.internal.window.WindowWatcher(
             onDraw = {},
+            onRootRemoved = { removedRoots.add(it) },
         )
         watcher.start()
         val activityController = org.robolectric.Robolectric.buildActivity(ScreenNameTrackerTest.SampleActivity::class.java)
@@ -651,14 +653,15 @@ class ReplayControllerTest {
         assertThat(watcher.trackedDrawListenerCount()).isEqualTo(1)
         assertThat(watcher.trackedDetachListenerCount()).isEqualTo(1)
 
-        // Explicit unwatchRootView removes draw and detach listeners.
+        // Explicit unwatchRootView removes draw and detach listeners and notifies onRootRemoved.
         watcher.unwatchRootView(rootView)
         org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
 
         assertThat(watcher.trackedDrawListenerCount()).isEqualTo(0)
         assertThat(watcher.trackedDetachListenerCount()).isEqualTo(0)
+        assertThat(removedRoots).hasSize(1)
 
-        // Re-watching and detaching the root view also cleans up automatically.
+        // Re-watching and detaching the root view also cleans up and invalidates capture.
         watcher.watchRootView(rootView)
         org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
         assertThat(watcher.trackedDrawListenerCount()).isEqualTo(1)
@@ -673,6 +676,7 @@ class ReplayControllerTest {
 
         assertThat(watcher.trackedDrawListenerCount()).isEqualTo(0)
         assertThat(watcher.trackedDetachListenerCount()).isEqualTo(0)
+        assertThat(removedRoots).hasSize(2)
 
         activityController.pause().stop().destroy()
         watcher.close()

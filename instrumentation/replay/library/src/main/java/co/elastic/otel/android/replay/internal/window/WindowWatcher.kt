@@ -38,6 +38,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 internal class WindowWatcher(
     private val onDraw: (View) -> Unit,
+    private val onRootRemoved: ((View) -> Unit)? = null,
     private val mainHandler: Handler = Handler(Looper.getMainLooper()),
 ) : Closeable {
 
@@ -70,6 +71,9 @@ internal class WindowWatcher(
     fun unwatchRootView(rootView: View) {
         runOnMainThread {
             detachDrawListener(rootView)
+            if (started.get()) {
+                onRootRemoved?.invoke(rootView)
+            }
         }
     }
 

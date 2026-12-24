@@ -22,6 +22,7 @@ import android.app.Application
 import co.elastic.otel.android.exporters.ExporterProvider
 import co.elastic.otel.android.features.diskbuffering.DiskBufferingConfiguration
 import co.elastic.otel.android.features.session.SessionIdGenerator
+import co.elastic.otel.android.instrumentation.internal.AgentClock
 import co.elastic.otel.android.instrumentation.internal.SessionObserver
 import co.elastic.otel.android.interceptor.Interceptor
 import co.elastic.otel.android.internal.features.clock.ElasticClockManager
@@ -52,7 +53,7 @@ class ManagedElasticOtelAgent private constructor(
     private val serviceManager: ServiceManager,
     internal val openTelemetry: ElasticOpenTelemetry,
     internal val features: ManagedFeatures
-) : ManagedElasticOtelAgentContract, SessionObserver {
+) : ManagedElasticOtelAgentContract, SessionObserver, AgentClock {
 
     init {
         features.elasticClockManager.initialize()
@@ -60,6 +61,10 @@ class ManagedElasticOtelAgent private constructor(
         features.sessionManager.initialize()
         features.exporterGateManager.initialize()
         features.instrumentationManager.initialize(this)
+    }
+
+    override fun currentTimeMillis(): Long {
+        return features.elasticClockManager.getClock().now() / 1_000_000L
     }
 
     override fun getCurrentSessionId(): String? {

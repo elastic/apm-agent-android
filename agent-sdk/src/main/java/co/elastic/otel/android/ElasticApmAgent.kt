@@ -408,7 +408,7 @@ class ElasticApmAgent internal constructor(
                 centralConfigurationManager?.getCentralConfiguration(),
                 sessionSampleRate
             )
-            managedFeatures.sessionManager.addListener(manager)
+            managedFeatures.sessionManager.addInlineListener(manager)
             managedFeatures.conditionalDropManager.dropWhen {
                 !manager.allowSignalExporting()
             }

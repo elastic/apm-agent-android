@@ -74,8 +74,8 @@ internal class CleanRoomH264Encoder(
 
     private val logger = Elog.getLogger()
 
-    override val width: Int = alignEven(requestedWidth)
-    override val height: Int = alignEven(requestedHeight)
+    override val width: Int
+    override val height: Int
     override var frameCount: Int = 0
         private set
     override var codecString: String = DEFAULT_AVC_CODEC
@@ -101,21 +101,34 @@ internal class CleanRoomH264Encoder(
             MediaCodec.createEncoderByType(MIME_TYPE_AVC)
         }
 
-        val clampedBitRate = clampBitRate(codec, requestedBitRate)
-        val format = MediaFormat.createVideoFormat(MIME_TYPE_AVC, width, height).apply {
-            setInteger(
-                MediaFormat.KEY_COLOR_FORMAT,
-                MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
-            )
-            setInteger(MediaFormat.KEY_BIT_RATE, clampedBitRate)
-            setInteger(MediaFormat.KEY_FRAME_RATE, frameRate.coerceAtLeast(1))
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_INTERVAL_SECONDS)
-            applyQualityTuning(this, Build.VERSION.SDK_INT, supportsVbr(codec))
-        }
-
         var createdSurface: Surface? = null
         var codecStarted = false
         try {
+            val videoCaps = try {
+                codec.codecInfo.getCapabilitiesForType(MIME_TYPE_AVC).videoCapabilities
+            } catch (_: Throwable) {
+                null
+            }
+            val (negotiatedWidth, negotiatedHeight) = negotiateDimensions(
+                requestedWidth = requestedWidth,
+                requestedHeight = requestedHeight,
+                capabilities = videoCaps,
+            )
+            width = negotiatedWidth
+            height = negotiatedHeight
+
+            val clampedBitRate = clampBitRate(codec, requestedBitRate)
+            val format = MediaFormat.createVideoFormat(MIME_TYPE_AVC, width, height).apply {
+                setInteger(
+                    MediaFormat.KEY_COLOR_FORMAT,
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
+                )
+                setInteger(MediaFormat.KEY_BIT_RATE, clampedBitRate)
+                setInteger(MediaFormat.KEY_FRAME_RATE, frameRate.coerceAtLeast(1))
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_INTERVAL_SECONDS)
+                applyQualityTuning(this, Build.VERSION.SDK_INT, supportsVbr(codec))
+            }
+
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             createdSurface = codec.createInputSurface()
             inputSurface = createdSurface
@@ -478,6 +491,91 @@ internal class CleanRoomH264Encoder(
         internal fun alignEven(dimension: Int): Int {
             val clamped = dimension.coerceAtLeast(16)
             return if (clamped % 2 == 0) clamped else clamped + 1
+        }
+
+        internal fun negotiateDimensions(
+            requestedWidth: Int,
+            requestedHeight: Int,
+            capabilities: MediaCodecInfo.VideoCapabilities?,
+        ): Pair<Int, Int> {
+            if (capabilities == null) {
+                return alignEven(requestedWidth) to alignEven(requestedHeight)
+            }
+            return try {
+                negotiateDimensions(
+                    requestedWidth = requestedWidth,
+                    requestedHeight = requestedHeight,
+                    widthAlignment = capabilities.widthAlignment,
+                    heightAlignment = capabilities.heightAlignment,
+                    minWidth = capabilities.supportedWidths.lower,
+                    maxWidth = capabilities.supportedWidths.upper,
+                    minHeight = capabilities.supportedHeights.lower,
+                    maxHeight = capabilities.supportedHeights.upper,
+                    isSizeSupported = { w, h -> capabilities.isSizeSupported(w, h) },
+                )
+            } catch (_: Throwable) {
+                alignEven(requestedWidth) to alignEven(requestedHeight)
+            }
+        }
+
+        internal fun negotiateDimensions(
+            requestedWidth: Int,
+            requestedHeight: Int,
+            widthAlignment: Int,
+            heightAlignment: Int,
+            minWidth: Int,
+            maxWidth: Int,
+            minHeight: Int,
+            maxHeight: Int,
+            isSizeSupported: (Int, Int) -> Boolean,
+        ): Pair<Int, Int> {
+            val wAlign = maxOf(2, widthAlignment)
+            val hAlign = maxOf(2, heightAlignment)
+            val alignedMinW = alignUp(minWidth.coerceAtLeast(16), wAlign)
+            val alignedMaxW = alignDown(maxWidth.coerceAtLeast(alignedMinW), wAlign).coerceAtLeast(alignedMinW)
+            val alignedMinH = alignUp(minHeight.coerceAtLeast(16), hAlign)
+            val alignedMaxH = alignDown(maxHeight.coerceAtLeast(alignedMinH), hAlign).coerceAtLeast(alignedMinH)
+
+            val targetW = alignNearestInRange(requestedWidth, wAlign, alignedMinW, alignedMaxW)
+            val targetH = alignNearestInRange(requestedHeight, hAlign, alignedMinH, alignedMaxH)
+            if (isSizeSupported(targetW, targetH)) {
+                return targetW to targetH
+            }
+
+            val baseW = targetW.toDouble()
+            val baseH = targetH.toDouble()
+            var scale = 0.9
+            while (scale >= 0.25) {
+                val candidateW = alignDown((baseW * scale).toInt(), wAlign)
+                    .coerceIn(alignedMinW, alignedMaxW)
+                val candidateH = alignDown((baseH * scale).toInt(), hAlign)
+                    .coerceIn(alignedMinH, alignedMaxH)
+                if (isSizeSupported(candidateW, candidateH)) {
+                    return candidateW to candidateH
+                }
+                scale -= 0.1
+            }
+            if (isSizeSupported(alignedMinW, alignedMinH)) {
+                return alignedMinW to alignedMinH
+            }
+            return targetW to targetH
+        }
+
+        private fun alignUp(value: Int, alignment: Int): Int {
+            val rem = value % alignment
+            return if (rem == 0) value else value + (alignment - rem)
+        }
+
+        private fun alignDown(value: Int, alignment: Int): Int {
+            val rem = value % alignment
+            return if (rem == 0) value else value - rem
+        }
+
+        private fun alignNearestInRange(value: Int, alignment: Int, minAligned: Int, maxAligned: Int): Int {
+            val clamped = value.coerceIn(minAligned, maxAligned)
+            val down = alignDown(clamped, alignment).coerceAtLeast(minAligned)
+            val up = alignUp(clamped, alignment).coerceAtMost(maxAligned)
+            return if (clamped - down <= up - clamped) down else up
         }
 
         internal fun clampBitRate(codec: MediaCodec, requestedBitRate: Int): Int {

@@ -344,6 +344,7 @@ internal class ReplayController(
 
         val watcher = WindowWatcher(
             onDraw = { frameCapturer?.markDirty() },
+            onRootRemoved = { frameCapturer?.markDirty() },
         )
         val tracker = ScreenNameTracker(
             application = application,

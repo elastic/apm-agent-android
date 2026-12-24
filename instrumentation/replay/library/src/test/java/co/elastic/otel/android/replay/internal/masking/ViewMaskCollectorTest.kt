@@ -21,6 +21,8 @@ package co.elastic.otel.android.replay.internal.masking
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.ColorDrawable
@@ -2339,6 +2341,174 @@ class ViewMaskCollectorTest {
             Rect(10, 10, 200, 60),
             Rect(10, 80, 200, 130),
         )
+    }
+
+    @Test
+    fun `invisible transition-retained child without legacy animation stays masked`() {
+        val context = RuntimeEnvironment.getApplication()
+        val root = FrameLayout(context)
+        val fadingSecret = TextView(context).apply {
+            text = "SECRET_DISAPPEARING"
+            visibility = View.GONE
+            alpha = 0.6f
+        }
+        root.addView(fadingSecret)
+        layoutView(root, 0, 0, 300, 200)
+        layoutView(fadingSecret, 20, 30, 220, 80)
+
+        // Simulate LayoutTransition / startViewTransition retaining a GONE child without view.animation.
+        root.startViewTransition(fadingSecret)
+        root.removeView(fadingSecret)
+
+        val masks = ViewMaskCollector.collect(
+            root,
+            ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+        )
+        assertThat(masks).containsExactly(Rect(20, 30, 220, 80))
+
+        // Also cover a GONE child still inside childCount while retained in mTransitioningViews.
+        root.endViewTransition(fadingSecret)
+        root.addView(fadingSecret)
+        layoutView(fadingSecret, 20, 30, 220, 80)
+        root.startViewTransition(fadingSecret)
+
+        val stillAttachedMasks = ViewMaskCollector.collect(
+            root,
+            ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+        )
+        assertThat(stillAttachedMasks).containsExactly(Rect(20, 30, 220, 80))
+    }
+
+    @Test
+    fun `native TextView shadow painted outside layout bounds in unclipped parent has zero leaked pixels`() {
+        val context = RuntimeEnvironment.getApplication()
+        val root = FrameLayout(context).apply {
+            clipChildren = false
+            clipToPadding = false
+        }
+        val textView = TextView(context).apply {
+            text = "PIN 9876"
+            textSize = 20f
+            setTextColor(Color.RED)
+            setShadowLayer(6f, 70f, 55f, Color.BLUE)
+        }
+        root.addView(textView)
+        layoutView(root, 0, 0, 400, 220)
+        layoutView(textView, 10, 10, 140, 60)
+
+        val bitmap = Bitmap.createBitmap(400, 220, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(Color.WHITE)
+        root.draw(canvas)
+
+        val layoutBox = Rect(10, 10, 140, 60)
+        var shadowOutsidePixels = 0
+        for (y in 0 until 220) {
+            for (x in 0 until 400) {
+                if (!layoutBox.contains(x, y) && bitmap.getPixel(x, y) != Color.WHITE) {
+                    shadowOutsidePixels++
+                }
+            }
+        }
+        assertThat(shadowOutsidePixels).isGreaterThan(0)
+
+        val masks = ViewMaskCollector.collect(
+            root,
+            ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+        )
+        val maskPaint = Paint().apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+        }
+        for (rect in masks) {
+            canvas.drawRect(rect, maskPaint)
+        }
+
+        var leakedPixels = 0
+        for (y in 0 until 220) {
+            for (x in 0 until 400) {
+                if (bitmap.getPixel(x, y) != Color.WHITE) {
+                    leakedPixels++
+                }
+            }
+        }
+        assertThat(leakedPixels).isEqualTo(0)
+        bitmap.recycle()
+    }
+
+    @Test
+    fun `ImageView with ScaleType MATRIX overflowing unclipped parent has zero leaked pixels`() {
+        val context = RuntimeEnvironment.getApplication()
+        val root = FrameLayout(context).apply {
+            clipChildren = false
+            clipToPadding = false
+        }
+        val imageBitmap = Bitmap.createBitmap(80, 60, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.RED)
+        }
+        val imageView = ImageView(context).apply {
+            scaleType = ImageView.ScaleType.MATRIX
+            setImageBitmap(imageBitmap)
+            imageMatrix = Matrix().apply {
+                setTranslate(90f, 70f)
+            }
+        }
+        root.addView(imageView)
+        layoutView(root, 0, 0, 300, 220)
+        layoutView(imageView, 10, 10, 60, 50)
+
+        val bitmap = Bitmap.createBitmap(300, 220, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(Color.WHITE)
+        root.draw(canvas)
+
+        val layoutBox = Rect(10, 10, 60, 50)
+        var overflowingPixels = 0
+        for (y in 0 until 220) {
+            for (x in 0 until 300) {
+                if (!layoutBox.contains(x, y) && bitmap.getPixel(x, y) != Color.WHITE) {
+                    overflowingPixels++
+                }
+            }
+        }
+        assertThat(overflowingPixels).isGreaterThan(0)
+
+        val masks = ViewMaskCollector.collect(
+            root,
+            ReplayConfiguration(enabled = true, maskAllText = false, maskAllImages = true, maskAllInputs = false),
+        )
+        val maskPaint = Paint().apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+        }
+        for (rect in masks) {
+            canvas.drawRect(rect, maskPaint)
+        }
+
+        var leakedPixels = 0
+        for (y in 0 until 220) {
+            for (x in 0 until 300) {
+                if (bitmap.getPixel(x, y) != Color.WHITE) {
+                    leakedPixels++
+                }
+            }
+        }
+        assertThat(leakedPixels).isEqualTo(0)
+        bitmap.recycle()
+        imageBitmap.recycle()
+    }
+
+    @Test
+    fun `readViewOverlay falls back to public View getOverlay when hidden API field is unavailable`() {
+        val context = RuntimeEnvironment.getApplication()
+        val root = FrameLayout(context)
+        val overlaySecret = TextView(context).apply { text = "OVERLAY_SECRET" }
+        layoutView(root, 0, 0, 300, 200)
+        layoutView(overlaySecret, 15, 25, 180, 75)
+        root.overlay.add(overlaySecret)
+
+        val overlay = ViewMaskCollector.readViewOverlay(root, field = null)
+        assertThat(overlay).isSameAs(root.overlay)
     }
 
     @Test

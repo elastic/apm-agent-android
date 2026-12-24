@@ -19,6 +19,7 @@
 package co.elastic.otel.android.replay.internal.masking
 
 import android.annotation.SuppressLint
+import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Rect
 import android.graphics.RectF
@@ -111,10 +112,14 @@ internal object ViewMaskCollector {
         inheritedTag: TagOverride,
         hasActiveLegacyTransform: Boolean,
         out: MutableList<Rect>,
+        retainedByTransition: Boolean = false,
+        clippedToOwnBounds: Boolean = true,
     ) {
         val viewAnimation = view.animation
         val retainedByLegacyAnimation = hasActiveLegacyAnimation(viewAnimation)
-        if ((view.visibility != View.VISIBLE && !retainedByLegacyAnimation) || view.alpha <= 0f) {
+        if ((view.visibility != View.VISIBLE && !retainedByLegacyAnimation && !retainedByTransition) ||
+            view.alpha <= 0f
+        ) {
             return
         }
 
@@ -144,6 +149,27 @@ internal object ViewMaskCollector {
         } else {
             null
         }
+        val selfMaskRect = if (hasSize && !clippedToOwnBounds) {
+            when (view) {
+                is TextView -> computeTextMaskRect(
+                    view = view,
+                    baseRect = clippedSelfRect,
+                    viewMatrix = viewMatrix,
+                    clipRect = clipRect,
+                    legacyTransformActive = legacyTransformActive,
+                )
+                is ImageView -> computeImageViewMaskRect(
+                    view = view,
+                    baseRect = clippedSelfRect,
+                    viewMatrix = viewMatrix,
+                    clipRect = clipRect,
+                    legacyTransformActive = legacyTransformActive,
+                )
+                else -> clippedSelfRect
+            }
+        } else {
+            clippedSelfRect
+        }
 
         val directTag = when (view.tag) {
             ElasticSessionReplay.MASK_VIEW_TAG -> TagOverride.MASK
@@ -157,7 +183,7 @@ internal object ViewMaskCollector {
         }
 
         val viewOverlay = readViewOverlay(view)
-        if (clippedSelfRect == null && !allowsUnclippedChildren && viewOverlay == null) {
+        if (selfMaskRect == null && !allowsUnclippedChildren && viewOverlay == null) {
             return
         }
 
@@ -183,8 +209,8 @@ internal object ViewMaskCollector {
 
         // 1. MASK_VIEW_TAG (direct or inherited) always masks.
         if (tagOverride == TagOverride.MASK) {
-            if (clippedSelfRect != null) {
-                out.add(clippedSelfRect)
+            if (selfMaskRect != null) {
+                out.add(selfMaskRect)
             }
             if (!allowsUnclippedChildren) {
                 return
@@ -193,16 +219,16 @@ internal object ViewMaskCollector {
 
         // 2. Password fields stay masked even inside an UNMASK subtree, if tagged UNMASK,
         //    or if listed in unmaskViewClasses.
-        if (clippedSelfRect != null && view is TextView && isPasswordView(view)) {
-            out.add(clippedSelfRect)
+        if (selfMaskRect != null && view is TextView && isPasswordView(view)) {
+            out.add(selfMaskRect)
             return
         }
 
         // 3. maskViewClasses masks unless directly tagged UNMASK (not bypassed by ancestor UNMASK),
         //    propagates MASK to children when clipChildren=false, and beats unmaskViewClasses.
         if (matchesMaskClass) {
-            if (clippedSelfRect != null) {
-                out.add(clippedSelfRect)
+            if (selfMaskRect != null) {
+                out.add(selfMaskRect)
             }
             if (!allowsUnclippedChildren) {
                 return
@@ -234,11 +260,11 @@ internal object ViewMaskCollector {
 
         // 4. Opaque surfaces require a direct UNMASK tag on the view itself so neither an ancestor
         //    UNMASK container nor unmaskViewClasses can silently expose web or surface content.
-        if (clippedSelfRect != null && effectiveTag != TagOverride.MASK &&
+        if (selfMaskRect != null && effectiveTag != TagOverride.MASK &&
             (view is WebView || view is SurfaceView || view is TextureView)
         ) {
             if (directTag != TagOverride.UNMASK) {
-                out.add(clippedSelfRect)
+                out.add(selfMaskRect)
                 return
             }
         }
@@ -249,32 +275,32 @@ internal object ViewMaskCollector {
             effectiveTag != TagOverride.MASK &&
             matchesAnyClass(view, config.effectiveUnmaskViewClasses)
 
-        if (clippedSelfRect != null &&
+        if (selfMaskRect != null &&
             effectiveTag != TagOverride.UNMASK &&
             effectiveTag != TagOverride.MASK &&
             !matchedUnmaskClass
         ) {
             when {
                 config.maskAllImages && hasImageBearingDrawable(view) -> {
-                    out.add(clippedSelfRect)
+                    out.add(selfMaskRect)
                     if (!allowsUnclippedChildren) {
                         return
                     }
                 }
                 view is TextView && config.maskAllImages &&
                     (hasCompoundDrawable(view) || hasInlineDrawableSpan(view)) -> {
-                    out.add(clippedSelfRect)
+                    out.add(selfMaskRect)
                     return
                 }
                 view is EditText -> {
                     if (config.maskAllInputs || config.maskAllText) {
-                        out.add(clippedSelfRect)
+                        out.add(selfMaskRect)
                         return
                     }
                 }
                 view is TextView -> {
                     if (config.maskAllText && hasVisibleTextContent(view)) {
-                        out.add(clippedSelfRect)
+                        out.add(selfMaskRect)
                         return
                     }
                 }
@@ -282,7 +308,7 @@ internal object ViewMaskCollector {
                     if (config.maskAllImages &&
                         (view.drawable != null || view.background != null || view.foreground != null)
                     ) {
-                        out.add(clippedSelfRect)
+                        out.add(selfMaskRect)
                         return
                     }
                 }
@@ -295,11 +321,19 @@ internal object ViewMaskCollector {
             } else {
                 clippedSelfRect ?: return
             }
+            val disappearingField = disappearingChildrenField
+            val transitioningField = transitioningViewsField
+            val disappearing = readViewGroupList(view, disappearingField)
+            val transitioning = readViewGroupList(view, transitioningField)
+            val hasRunningLayoutTransition = view.layoutTransition?.isRunning == true
             val childCount = view.childCount
             val scrollX = view.scrollX
             val scrollY = view.scrollY
             for (i in 0 until childCount) {
                 val child = view.getChildAt(i) ?: continue
+                val childRetainedByTransition = isInIdentityList(disappearing, child) ||
+                    isInIdentityList(transitioning, child) ||
+                    (child.visibility != View.VISIBLE && hasRunningLayoutTransition)
                 walkChild(
                     child = child,
                     parentMatrix = viewMatrix,
@@ -312,10 +346,15 @@ internal object ViewMaskCollector {
                     inheritedTag = effectiveTag,
                     hasActiveLegacyTransform = legacyTransformActive,
                     out = out,
+                    retainedByTransition = childRetainedByTransition,
+                    clippedToOwnBounds = !allowsUnclippedChildren,
                 )
             }
             walkTransitionRetainedChildren(
                 parent = view,
+                disappearing = disappearing,
+                transitioning = transitioning,
+                fieldsAvailable = disappearingField != null || transitioningField != null,
                 parentMatrix = viewMatrix,
                 scrollX = scrollX,
                 scrollY = scrollY,
@@ -326,6 +365,7 @@ internal object ViewMaskCollector {
                 inheritedTag = effectiveTag,
                 hasActiveLegacyTransform = legacyTransformActive,
                 out = out,
+                clippedToOwnBounds = !allowsUnclippedChildren,
             )
         }
     }
@@ -342,6 +382,8 @@ internal object ViewMaskCollector {
         inheritedTag: TagOverride,
         hasActiveLegacyTransform: Boolean,
         out: MutableList<Rect>,
+        retainedByTransition: Boolean = false,
+        clippedToOwnBounds: Boolean = true,
     ) {
         val childMatrix = Matrix(parentMatrix)
         childMatrix.preTranslate(
@@ -362,11 +404,16 @@ internal object ViewMaskCollector {
             inheritedTag = inheritedTag,
             hasActiveLegacyTransform = hasActiveLegacyTransform,
             out = out,
+            retainedByTransition = retainedByTransition,
+            clippedToOwnBounds = clippedToOwnBounds,
         )
     }
 
     private fun walkTransitionRetainedChildren(
         parent: ViewGroup,
+        disappearing: List<*>?,
+        transitioning: List<*>?,
+        fieldsAvailable: Boolean,
         parentMatrix: Matrix,
         scrollX: Int,
         scrollY: Int,
@@ -377,17 +424,14 @@ internal object ViewMaskCollector {
         inheritedTag: TagOverride,
         hasActiveLegacyTransform: Boolean,
         out: MutableList<Rect>,
+        clippedToOwnBounds: Boolean = true,
     ) {
-        val disappearingField = disappearingChildrenField
-        val transitioningField = transitioningViewsField
-        if (disappearingField == null && transitioningField == null) {
+        if (!fieldsAvailable) {
             if (parent.layoutTransition?.isRunning == true && !childClip.isEmpty) {
                 out.add(Rect(childClip))
             }
             return
         }
-        val disappearing = readViewGroupList(parent, disappearingField)
-        val transitioning = readViewGroupList(parent, transitioningField)
         if (disappearing.isNullOrEmpty() && transitioning.isNullOrEmpty()) {
             return
         }
@@ -411,6 +455,8 @@ internal object ViewMaskCollector {
                     inheritedTag = inheritedTag,
                     hasActiveLegacyTransform = hasActiveLegacyTransform,
                     out = out,
+                    retainedByTransition = true,
+                    clippedToOwnBounds = clippedToOwnBounds,
                 )
             }
         }
@@ -433,9 +479,23 @@ internal object ViewMaskCollector {
                     inheritedTag = inheritedTag,
                     hasActiveLegacyTransform = hasActiveLegacyTransform,
                     out = out,
+                    retainedByTransition = true,
+                    clippedToOwnBounds = clippedToOwnBounds,
                 )
             }
         }
+    }
+
+    private fun isInIdentityList(list: List<*>?, candidate: View): Boolean {
+        if (list.isNullOrEmpty()) {
+            return false
+        }
+        for (entry in list) {
+            if (entry === candidate) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun isAlreadyVisitedOrCurrentChild(
@@ -537,6 +597,7 @@ internal object ViewMaskCollector {
                 inheritedTag = inheritedTag,
                 hasActiveLegacyTransform = hasActiveLegacyTransform,
                 out = out,
+                clippedToOwnBounds = false,
             )
         }
     }
@@ -653,13 +714,134 @@ internal object ViewMaskCollector {
         return false
     }
 
-    private fun readViewOverlay(view: View): ViewOverlay? {
-        val field = viewOverlayField ?: return null
+    internal fun readViewOverlay(view: View, field: Field? = viewOverlayField): ViewOverlay? {
+        if (field != null) {
+            try {
+                return field.get(view) as? ViewOverlay
+            } catch (_: Throwable) {
+                // Hidden-API access failed; fall back to public View.getOverlay().
+            }
+        }
         return try {
-            field.get(view) as? ViewOverlay
+            view.overlay
         } catch (_: Throwable) {
             null
         }
+    }
+
+    private fun computeTextMaskRect(
+        view: TextView,
+        baseRect: Rect?,
+        viewMatrix: Matrix,
+        clipRect: Rect,
+        legacyTransformActive: Boolean,
+    ): Rect? {
+        if (legacyTransformActive) {
+            return if (!clipRect.isEmpty) Rect(clipRect) else null
+        }
+        val radius = view.shadowRadius
+        if (radius <= 0f || Color.alpha(view.shadowColor) == 0) {
+            return baseRect
+        }
+        val dx = view.shadowDx
+        val dy = view.shadowDy
+        if (!radius.isFinite() || !dx.isFinite() || !dy.isFinite()) {
+            return if (!clipRect.isEmpty) Rect(clipRect) else null
+        }
+        val w = view.width.toFloat()
+        val h = view.height.toFloat()
+        val mapped = mapRectOutward(
+            matrix = viewMatrix,
+            left = minOf(0f, dx - radius),
+            top = minOf(0f, dy - radius),
+            right = maxOf(w, w + dx + radius),
+            bottom = maxOf(h, h + dy + radius),
+        )
+        if (!mapped.intersect(clipRect) || mapped.isEmpty) {
+            return baseRect
+        }
+        return if (baseRect == null) mapped else Rect(baseRect).apply { union(mapped) }
+    }
+
+    private fun computeImageViewMaskRect(
+        view: ImageView,
+        baseRect: Rect?,
+        viewMatrix: Matrix,
+        clipRect: Rect,
+        legacyTransformActive: Boolean,
+    ): Rect? {
+        if (legacyTransformActive) {
+            return if (!clipRect.isEmpty) Rect(clipRect) else null
+        }
+        if (view.cropToPadding) {
+            return baseRect
+        }
+        val drawable = view.drawable ?: return baseRect
+        val scaleType = view.scaleType
+        if (scaleType != ImageView.ScaleType.MATRIX &&
+            scaleType != ImageView.ScaleType.CENTER &&
+            scaleType != ImageView.ScaleType.CENTER_CROP
+        ) {
+            return baseRect
+        }
+
+        val bounds = drawable.bounds.takeIf { !it.isEmpty }
+            ?: if (drawable.intrinsicWidth > 0 && drawable.intrinsicHeight > 0) {
+                Rect(0, 0, drawable.intrinsicWidth, drawable.intrinsicHeight)
+            } else {
+                return if (!clipRect.isEmpty) Rect(clipRect) else null
+            }
+
+        val drawMatrix = Matrix()
+        when (scaleType) {
+            ImageView.ScaleType.MATRIX -> {
+                val imgMatrix = view.imageMatrix
+                val values = FloatArray(9)
+                imgMatrix.getValues(values)
+                if (values.any { !it.isFinite() }) {
+                    return if (!clipRect.isEmpty) Rect(clipRect) else null
+                }
+                drawMatrix.set(imgMatrix)
+            }
+            ImageView.ScaleType.CENTER -> {
+                val vWidth = (view.width - view.paddingLeft - view.paddingRight).toFloat()
+                val vHeight = (view.height - view.paddingTop - view.paddingBottom).toFloat()
+                drawMatrix.setTranslate(
+                    (vWidth - bounds.width()) * 0.5f,
+                    (vHeight - bounds.height()) * 0.5f,
+                )
+            }
+            ImageView.ScaleType.CENTER_CROP -> {
+                val vWidth = (view.width - view.paddingLeft - view.paddingRight).toFloat()
+                val vHeight = (view.height - view.paddingTop - view.paddingBottom).toFloat()
+                val dWidth = bounds.width().toFloat()
+                val dHeight = bounds.height().toFloat()
+                if (dWidth <= 0f || dHeight <= 0f) {
+                    return if (!clipRect.isEmpty) Rect(clipRect) else null
+                }
+                val scale = maxOf(vWidth / dWidth, vHeight / dHeight)
+                val dx = (vWidth - dWidth * scale) * 0.5f
+                val dy = (vHeight - dHeight * scale) * 0.5f
+                drawMatrix.setScale(scale, scale)
+                drawMatrix.postTranslate(dx, dy)
+            }
+            else -> return baseRect
+        }
+
+        val fullMatrix = Matrix(viewMatrix)
+        fullMatrix.preTranslate(view.paddingLeft.toFloat(), view.paddingTop.toFloat())
+        fullMatrix.preConcat(drawMatrix)
+        val mapped = mapRectOutward(
+            matrix = fullMatrix,
+            left = bounds.left.toFloat(),
+            top = bounds.top.toFloat(),
+            right = bounds.right.toFloat(),
+            bottom = bounds.bottom.toFloat(),
+        )
+        if (!mapped.intersect(clipRect) || mapped.isEmpty) {
+            return baseRect
+        }
+        return if (baseRect == null) mapped else Rect(baseRect).apply { union(mapped) }
     }
 
     private fun readOverlayViewGroup(overlay: ViewOverlay): ViewGroup? {

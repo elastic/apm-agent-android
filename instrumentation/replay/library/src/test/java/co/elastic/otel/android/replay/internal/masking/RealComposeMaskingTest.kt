@@ -40,9 +40,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.LayoutInfo
 import androidx.compose.ui.layout.ModifierInfo
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsConfiguration
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -53,7 +55,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.TextObfuscationMode
 import androidx.fragment.app.FragmentActivity
+import co.elastic.otel.android.replay.ElasticSessionReplay
 import co.elastic.otel.android.replay.ReplayConfiguration
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.Test
@@ -437,6 +443,252 @@ class RealComposeMaskingTest {
             .isEqualTo(0)
     }
 
+    @Test
+    fun `Compose BasicTextField with TextFieldState masks rendered input with zero leaked pixels`() {
+        val state = TextFieldState(initialText = "user@secret.example")
+        val inputOnlyConfig = ReplayConfiguration.builder()
+            .setMaskAllText(false)
+            .setMaskAllImages(false)
+            .setMaskAllInputs(true)
+            .build()
+
+        val result = renderAndMaskCompose(
+            widthPx = 320,
+            heightPx = 100,
+            config = inputOnlyConfig,
+        ) { composer, _ ->
+            composeBox(
+                modifier = Modifier.fillMaxSize().padding(16.dp),
+                composer = composer,
+            ) { c, _ ->
+                composeBasicTextFieldState(
+                    state = state,
+                    modifier = Modifier.size(width = 260.dp, height = 44.dp),
+                    style = TextStyle(
+                        color = androidx.compose.ui.graphics.Color.Black,
+                        fontSize = 18.sp,
+                    ),
+                    composer = c,
+                )
+            }
+        }
+
+        assertThat(result.paintedPixelsBeforeMask).isGreaterThan(0)
+        assertThat(result.masks).isNotEmpty()
+        assertThat(result.leakedPixelsAfterMask)
+            .describedAs("BasicTextField(TextFieldState) pixels must be fully masked when maskAllInputs=true")
+            .isEqualTo(0)
+
+        // When both maskAllInputs and maskAllText are false, non-password BasicTextField is unmasked.
+        val unmaskedConfig = ReplayConfiguration.builder()
+            .setMaskAllText(false)
+            .setMaskAllImages(false)
+            .setMaskAllInputs(false)
+            .build()
+        val unmaskedResult = renderAndMaskCompose(
+            widthPx = 320,
+            heightPx = 100,
+            config = unmaskedConfig,
+        ) { composer, _ ->
+            composeBasicTextFieldState(
+                state = TextFieldState(initialText = "public-query"),
+                modifier = Modifier.size(width = 260.dp, height = 44.dp),
+                style = TextStyle(
+                    color = androidx.compose.ui.graphics.Color.Black,
+                    fontSize = 18.sp,
+                ),
+                composer = composer,
+            )
+        }
+        assertThat(unmaskedResult.masks).isEmpty()
+    }
+
+    @Test
+    fun `Compose BasicTextField with TextFieldState shadow and stroke masks all painted pixels`() {
+        val state = TextFieldState(initialText = "PIN_4242")
+        val result = renderAndMaskCompose(widthPx = 340, heightPx = 160) { composer, _ ->
+            composeBox(
+                modifier = Modifier.fillMaxSize().padding(30.dp),
+                composer = composer,
+            ) { c, _ ->
+                composeBasicTextFieldState(
+                    state = state,
+                    modifier = Modifier.size(width = 200.dp, height = 48.dp),
+                    style = TextStyle(
+                        color = androidx.compose.ui.graphics.Color.Black,
+                        fontSize = 22.sp,
+                        shadow = Shadow(
+                            color = androidx.compose.ui.graphics.Color.Red,
+                            offset = Offset(40f, 35f),
+                            blurRadius = 4f,
+                        ),
+                        drawStyle = Stroke(width = 16f),
+                    ),
+                    composer = c,
+                )
+            }
+        }
+
+        assertThat(result.paintedPixelsBeforeMask).isGreaterThan(0)
+        assertThat(result.leakedPixelsAfterMask)
+            .describedAs("BasicTextField(TextFieldState) shadow and stroke pixels must be fully masked")
+            .isEqualTo(0)
+    }
+
+    @Test
+    fun `Compose BasicSecureTextField cannot be bypassed by UNMASK or disabled maskAll flags`() {
+        val relaxedConfig = ReplayConfiguration.builder()
+            .setMaskAllText(false)
+            .setMaskAllImages(false)
+            .setMaskAllInputs(false)
+            .build()
+
+        for (mode in listOf(
+            TextObfuscationMode.Hidden,
+            TextObfuscationMode.RevealLastTyped,
+            TextObfuscationMode.Visible,
+        )) {
+            val state = TextFieldState(initialText = "SuperSecret!99")
+            val result = renderAndMaskCompose(
+                widthPx = 320,
+                heightPx = 100,
+                config = relaxedConfig,
+            ) { composer, _ ->
+                composeBox(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag(ElasticSessionReplay.UNMASK_VIEW_TAG)
+                        .padding(12.dp),
+                    composer = composer,
+                ) { c, _ ->
+                    composeBasicSecureTextField(
+                        state = state,
+                        modifier = Modifier
+                            .size(width = 260.dp, height = 44.dp)
+                            .testTag(ElasticSessionReplay.UNMASK_VIEW_TAG),
+                        style = TextStyle(
+                            color = androidx.compose.ui.graphics.Color.Black,
+                            fontSize = 18.sp,
+                        ),
+                        textObfuscationMode = mode,
+                        composer = c,
+                    )
+                }
+            }
+
+            assertThat(result.paintedPixelsBeforeMask)
+                .describedAs("BasicSecureTextField ($mode) should paint visible pixels")
+                .isGreaterThan(0)
+            assertThat(result.masks)
+                .describedAs("BasicSecureTextField ($mode) must emit password mask despite UNMASK")
+                .isNotEmpty()
+            assertThat(result.leakedPixelsAfterMask)
+                .describedAs("BasicSecureTextField ($mode) must have zero leaked pixels even when UNMASKed")
+                .isEqualTo(0)
+        }
+    }
+
+    @Test
+    fun `Compose Modifier graphicsLayer scale, rotation, translation, and alpha are masked accurately`() {
+        val transformResult = renderAndMaskCompose(widthPx = 360, heightPx = 220) { composer, _ ->
+            composeBox(
+                modifier = Modifier.fillMaxSize().padding(40.dp),
+                composer = composer,
+            ) { c, _ ->
+                composeBasicText(
+                    text = "ROTATED_SECRET",
+                    modifier = Modifier
+                        .size(width = 160.dp, height = 36.dp)
+                        .graphicsLayer(
+                            scaleX = 1.3f,
+                            scaleY = 1.25f,
+                            rotationZ = 22f,
+                            translationX = 40f,
+                            translationY = 20f,
+                        ),
+                    style = TextStyle(
+                        color = androidx.compose.ui.graphics.Color.Black,
+                        fontSize = 18.sp,
+                    ),
+                    composer = c,
+                )
+            }
+        }
+
+        val untransformedBox = Rect(40, 40, 200, 76)
+        assertThat(transformResult.paintedPixelsOutsideBox(untransformedBox))
+            .describedAs("graphicsLayer-transformed text must paint outside its untransformed layout box")
+            .isGreaterThan(0)
+        assertThat(transformResult.leakedPixelsAfterMask)
+            .describedAs("graphicsLayer scale/rotation/translation text must have zero leaked pixels")
+            .isEqualTo(0)
+
+        // Parent Box carrying graphicsLayer transform must also expand child text mask accurately.
+        val parentTransformResult = renderAndMaskCompose(widthPx = 360, heightPx = 220) { composer, _ ->
+            composeBox(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(40.dp)
+                    .graphicsLayer(
+                        scaleX = 1.25f,
+                        scaleY = 1.25f,
+                        rotationZ = -18f,
+                        translationX = 30f,
+                        translationY = 25f,
+                    ),
+                composer = composer,
+            ) { c, _ ->
+                composeBasicText(
+                    text = "PARENT_LAYER_SECRET",
+                    modifier = Modifier.size(width = 180.dp, height = 36.dp),
+                    style = TextStyle(
+                        color = androidx.compose.ui.graphics.Color.Black,
+                        fontSize = 18.sp,
+                    ),
+                    composer = c,
+                )
+            }
+        }
+        assertThat(parentTransformResult.paintedPixelsBeforeMask).isGreaterThan(0)
+        assertThat(parentTransformResult.leakedPixelsAfterMask)
+            .describedAs("Child text inside graphicsLayer-transformed parent must have zero leaked pixels")
+            .isEqualTo(0)
+
+        // Translucent alpha (0.35f) paints readable pixels and must be masked completely.
+        val translucentResult = renderAndMaskCompose(widthPx = 240, heightPx = 80) { composer, _ ->
+            composeBasicText(
+                text = "FAINT_SECRET",
+                modifier = Modifier
+                    .size(width = 200.dp, height = 40.dp)
+                    .graphicsLayer(alpha = 0.35f),
+                style = TextStyle(
+                    color = androidx.compose.ui.graphics.Color.Black,
+                    fontSize = 18.sp,
+                ),
+                composer = composer,
+            )
+        }
+        assertThat(translucentResult.paintedPixelsBeforeMask).isGreaterThan(0)
+        assertThat(translucentResult.leakedPixelsAfterMask).isEqualTo(0)
+
+        // Fully transparent alpha (0f) paints no pixels and must not leak.
+        val zeroAlphaResult = renderAndMaskCompose(widthPx = 240, heightPx = 80) { composer, _ ->
+            composeBasicText(
+                text = "INVISIBLE_SECRET",
+                modifier = Modifier
+                    .size(width = 200.dp, height = 40.dp)
+                    .graphicsLayer(alpha = 0f),
+                style = TextStyle(
+                    color = androidx.compose.ui.graphics.Color.Black,
+                    fontSize = 18.sp,
+                ),
+                composer = composer,
+            )
+        }
+        assertThat(zeroAlphaResult.paintedPixelsBeforeMask).isEqualTo(0)
+        assertThat(zeroAlphaResult.leakedPixelsAfterMask).isEqualTo(0)
+    }
+
     private data class ComposeMaskRenderResult(
         val composeBounds: Rect,
         val masks: List<Rect>,
@@ -460,6 +712,7 @@ class RealComposeMaskingTest {
     private fun renderAndMaskCompose(
         widthPx: Int,
         heightPx: Int,
+        config: ReplayConfiguration = ReplayConfiguration.builder().build(),
         content: (Composer, Int) -> Unit,
     ): ComposeMaskRenderResult {
         val composeView = mountComposeView(widthPx, heightPx, content)
@@ -472,7 +725,7 @@ class RealComposeMaskingTest {
         val rawCopy = bitmap.copy(Bitmap.Config.ARGB_8888, false)
         val paintedBefore = countNonWhitePixels(bitmap)
 
-        val masks = ViewMaskCollector.collect(composeView, ReplayConfiguration.builder().build())
+        val masks = ViewMaskCollector.collect(composeView, config)
         val maskPaint = Paint().apply {
             color = Color.WHITE
             style = Paint.Style.FILL
@@ -665,6 +918,92 @@ class RealComposeMaskingTest {
             composer,
             0,
             0,
+        )
+    }
+
+    private fun composeBasicTextFieldState(
+        state: TextFieldState,
+        modifier: Modifier = Modifier,
+        style: TextStyle = TextStyle.Default,
+        composer: Composer,
+    ) {
+        val basicTextFieldKt = Class.forName("androidx.compose.foundation.text.BasicTextFieldKt")
+        val method = basicTextFieldKt.declaredMethods.first {
+            it.name == "BasicTextField" &&
+                it.parameterTypes.size == 19 &&
+                it.parameterTypes[0] == TextFieldState::class.java
+        }
+        // Defaults bitmask: skip optional params (enabled=true, readOnly=false, keyboardOptions, cursorBrush, etc.)
+        // Parameters: 0:state, 1:modifier, 2:enabled, 3:readOnly, 4:inputTransformation, 5:textStyle,
+        // 6:keyboardOptions, 7:onKeyboardAction, 8:lineLimits, 9:onTextLayout, 10:interactionSource,
+        // 11:cursorBrush, 12:outputTransformation, 13:decorator, 14:scrollState, 15:composer, 16:changed, 17:changed1, 18:default
+        val defaultMask = (1 shl 2) or (1 shl 3) or (1 shl 4) or (1 shl 6) or (1 shl 7) or
+            (1 shl 9) or (1 shl 10) or (1 shl 11) or (1 shl 12) or (1 shl 13) or (1 shl 14)
+        method.invoke(
+            null,
+            state,
+            modifier,
+            true,
+            false,
+            null,
+            style,
+            null,
+            null,
+            TextFieldLineLimits.SingleLine,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            composer,
+            0,
+            0,
+            defaultMask,
+        )
+    }
+
+    private fun composeBasicSecureTextField(
+        state: TextFieldState,
+        modifier: Modifier = Modifier,
+        style: TextStyle = TextStyle.Default,
+        textObfuscationMode: TextObfuscationMode = TextObfuscationMode.RevealLastTyped,
+        composer: Composer,
+    ) {
+        val modeValue = TextObfuscationMode::class.java.getDeclaredField("value").apply {
+            isAccessible = true
+        }.getInt(textObfuscationMode)
+        val secureKt = Class.forName("androidx.compose.foundation.text.BasicSecureTextFieldKt")
+        val method = secureKt.declaredMethods.first {
+            it.name.startsWith("BasicSecureTextField-") &&
+                it.parameterTypes.size == 18 &&
+                it.parameterTypes[0] == TextFieldState::class.java
+        }
+        // Parameters: 0:state, 1:modifier, 2:enabled, 3:readOnly, 4:inputTransformation, 5:textStyle,
+        // 6:keyboardOptions, 7:onKeyboardAction, 8:onTextLayout, 9:interactionSource, 10:cursorBrush,
+        // 11:decorator, 12:textObfuscationMode, 13:textObfuscationCharacter, 14:composer, 15:changed, 16:changed1, 17:default
+        val defaultMask = (1 shl 2) or (1 shl 3) or (1 shl 4) or (1 shl 6) or (1 shl 7) or
+            (1 shl 8) or (1 shl 9) or (1 shl 10) or (1 shl 11) or (1 shl 13)
+        method.invoke(
+            null,
+            state,
+            modifier,
+            true,
+            false,
+            null,
+            style,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            modeValue,
+            '\u2022',
+            composer,
+            0,
+            0,
+            defaultMask,
         )
     }
 }

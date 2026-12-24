@@ -49,6 +49,7 @@ class Mp4VideoSinkTest {
         override val outputFile: File,
         override val width: Int,
         override val height: Int,
+        override val codecString: String = CleanRoomH264Encoder.DEFAULT_AVC_CODEC,
     ) : VideoSegmentEncoder {
         override var frameCount: Int = 0
             private set
@@ -172,11 +173,13 @@ class Mp4VideoSinkTest {
         val decoded = String(Base64.decode(payload.getString("data"), Base64.NO_WRAP))
         assertThat(decoded).isEqualTo("FAKE_MP4_BYTES_3")
 
-        // Temp file was cleaned up immediately.
-        assertThat(createdFiles).hasSize(1)
+        // Segment 1 temp file was cleaned up immediately; reseeded encoder's temp file is cleaned up on close.
+        assertThat(createdFiles).hasSize(2)
         assertThat(createdFiles.first().exists()).isFalse()
 
         sink.close()
+        assertThat(createdFiles.all { !it.exists() }).isTrue()
+        assertThat(exporter.finishedLogRecordItems).hasSize(1)
     }
 
     @Test
@@ -485,7 +488,7 @@ class Mp4VideoSinkTest {
                 ),
             )
         }
-        val denseEncoder = encoders.last()
+        val denseEncoder = encoders.last { it.closed }
         assertThat(denseEncoder.recordedPtsUs).hasSize(16)
         assertThat(denseEncoder.recordedPtsUs.last()).isEqualTo(15_000_000L)
 
@@ -553,5 +556,204 @@ class Mp4VideoSinkTest {
             releaseCodec = { notStartedEvents.add("codec.release") },
         )
         assertThat(notStartedEvents).containsExactly("surface.release", "codec.release")
+    }
+
+    @Test
+    fun `size change extends prior video through resize timestamp before closing`() {
+        val exporter = InMemoryLogRecordExporter.create()
+        val otel = OpenTelemetrySdk.builder()
+            .setLoggerProvider(
+                SdkLoggerProvider.builder()
+                    .addLogRecordProcessor(SimpleLogRecordProcessor.create(exporter))
+                    .build(),
+            )
+            .build()
+        val emitter = ReplayLogEmitter.create(otel, maxChunkBytes = 262_144)
+        val nowMs = AtomicLong(1_000L)
+        val encoders = mutableListOf<FakeVideoSegmentEncoder>()
+
+        val sink = Mp4VideoSink(
+            cacheDir = File(RuntimeEnvironment.getApplication().cacheDir, "mp4-resize-extend-test"),
+            emitter = emitter,
+            config = ReplayConfiguration(enabled = true, segmentDurationMs = 15_000L),
+            encoderFactory = { file, w, h, _, _ ->
+                FakeVideoSegmentEncoder(file, w, h).also { encoders.add(it) }
+            },
+            apiLevelProvider = { 33 },
+            clockMs = { nowMs.get() },
+        )
+
+        sink.startSegment(sessionId = "sess-resize", segmentId = "seg-resize")
+        sink.onFrame(
+            CapturedFrame(
+                bitmap = Bitmap.createBitmap(180, 320, Bitmap.Config.ARGB_8888),
+                timestampMs = 1_000L,
+                sourceWidth = 360,
+                sourceHeight = 640,
+                screenName = "PortraitScreen",
+            ),
+        )
+
+        // Screen stays static for 10s, then rotates to landscape at 11s.
+        nowMs.set(11_000L)
+        sink.onFrame(
+            CapturedFrame(
+                bitmap = Bitmap.createBitmap(320, 180, Bitmap.Config.ARGB_8888),
+                timestampMs = 11_000L,
+                sourceWidth = 640,
+                sourceHeight = 360,
+                screenName = "LandscapeScreen",
+            ),
+        )
+
+        assertThat(exporter.finishedLogRecordItems).hasSize(1)
+        val firstPayload = JSONObject(exporter.finishedLogRecordItems[0].bodyValue!!.asString())
+            .getJSONObject("data").getJSONObject("payload")
+        assertThat(firstPayload.getLong("startTimestamp")).isEqualTo(1_000L)
+        assertThat(firstPayload.getLong("endTimestamp")).isEqualTo(11_000L)
+        assertThat(firstPayload.getInt("width")).isEqualTo(180)
+        assertThat(firstPayload.getInt("height")).isEqualTo(320)
+        // Initial frame at 0 us + extended static tail at 10_000_000 us + short tail closer.
+        assertThat(encoders[0].recordedPtsUs).containsExactly(
+            0L,
+            10_000_000L,
+            10_000_000L + Mp4VideoSink.TAIL_CLOSER_DELTA_US,
+        )
+
+        nowMs.set(12_000L)
+        sink.flush()
+        assertThat(exporter.finishedLogRecordItems).hasSize(2)
+        val secondPayload = JSONObject(exporter.finishedLogRecordItems[1].bodyValue!!.asString())
+            .getJSONObject("data").getJSONObject("payload")
+        assertThat(secondPayload.getLong("startTimestamp")).isEqualTo(11_000L)
+        assertThat(secondPayload.getLong("endTimestamp")).isEqualTo(12_000L)
+        assertThat(secondPayload.getInt("width")).isEqualTo(320)
+        assertThat(secondPayload.getInt("height")).isEqualTo(180)
+    }
+
+    @Test
+    fun `frame-triggered rotation reseeds encoder so subsequent static interval continues recording`() {
+        val exporter = InMemoryLogRecordExporter.create()
+        val otel = OpenTelemetrySdk.builder()
+            .setLoggerProvider(
+                SdkLoggerProvider.builder()
+                    .addLogRecordProcessor(SimpleLogRecordProcessor.create(exporter))
+                    .build(),
+            )
+            .build()
+        val emitter = ReplayLogEmitter.create(otel, maxChunkBytes = 262_144)
+        val scheduler = Handler(Looper.getMainLooper())
+        val nowMs = AtomicLong(1_000L)
+        val encoders = mutableListOf<FakeVideoSegmentEncoder>()
+
+        val sink = Mp4VideoSink(
+            cacheDir = File(RuntimeEnvironment.getApplication().cacheDir, "mp4-frame-reseed-test"),
+            emitter = emitter,
+            config = ReplayConfiguration(enabled = true, segmentDurationMs = 5_000L),
+            encoderFactory = { file, w, h, _, _ ->
+                FakeVideoSegmentEncoder(file, w, h).also { encoders.add(it) }
+            },
+            apiLevelProvider = { 33 },
+            scheduler = scheduler,
+            clockMs = { nowMs.get() },
+        )
+
+        sink.startSegment(sessionId = "sess-reseed", segmentId = "seg-reseed")
+        sink.onFrame(
+            CapturedFrame(
+                bitmap = Bitmap.createBitmap(180, 320, Bitmap.Config.ARGB_8888),
+                timestampMs = 1_000L,
+                sourceWidth = 360,
+                sourceHeight = 640,
+                screenName = "StaticAfterChange",
+            ),
+        )
+
+        // A changed frame crosses the 5s boundary before the timer fires -> emits segment 1 AND reseeds segment 2.
+        nowMs.set(6_000L)
+        sink.onFrame(
+            CapturedFrame(
+                bitmap = Bitmap.createBitmap(180, 320, Bitmap.Config.ARGB_8888),
+                timestampMs = 6_000L,
+                sourceWidth = 360,
+                sourceHeight = 640,
+                screenName = "StaticAfterChange",
+            ),
+        )
+        assertThat(exporter.finishedLogRecordItems).hasSize(1)
+        assertThat(encoders).hasSize(2)
+        assertThat(encoders[1].recordedPtsUs).containsExactly(0L)
+
+        // Screen stays completely static for the next 5s -> timer fires and emits segment 2 [6s..11s].
+        nowMs.set(11_000L)
+        shadowOf(Looper.getMainLooper()).idleFor(5_000L, TimeUnit.MILLISECONDS)
+
+        assertThat(exporter.finishedLogRecordItems).hasSize(2)
+        val seg2 = JSONObject(exporter.finishedLogRecordItems[1].bodyValue!!.asString())
+            .getJSONObject("data").getJSONObject("payload")
+        assertThat(seg2.getLong("startTimestamp")).isEqualTo(6_000L)
+        assertThat(seg2.getLong("endTimestamp")).isEqualTo(11_000L)
+        sink.close()
+    }
+
+    @Test
+    fun `parses AVC codec string from SPS and propagates encoder codecString into MP4 envelope`() {
+        // Annex-B 4-byte start code + SPS NAL (0x67) + High Profile (0x64) + constraints (0x00) + Level 3.2 (0x20).
+        val annexB4 = java.nio.ByteBuffer.wrap(byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x20, 0xAC.toByte()))
+        val posBefore = annexB4.position()
+        assertThat(CleanRoomH264Encoder.parseAvcCodecString(annexB4)).isEqualTo("avc1.640020")
+        assertThat(annexB4.position()).isEqualTo(posBefore)
+
+        // Annex-B 3-byte start code with leading AUD NAL (type 9) before SPS NAL (type 7): Main Profile Level 3.1.
+        val annexB3 = java.nio.ByteBuffer.wrap(
+            byteArrayOf(0x00, 0x00, 0x01, 0x09, 0x10, 0x00, 0x00, 0x01, 0x67, 0x4D, 0x40, 0x1F, 0x99.toByte()),
+        )
+        assertThat(CleanRoomH264Encoder.parseAvcCodecString(annexB3)).isEqualTo("avc1.4D401F")
+
+        // ISO/IEC 14496-15 avcC record: version=1, profile=0x42, compat=0xC0, level=0x28, lengthSizeMinusOne=0xFF.
+        val avcC = java.nio.ByteBuffer.wrap(byteArrayOf(0x01, 0x42, 0xC0.toByte(), 0x28, 0xFF.toByte()))
+        assertThat(CleanRoomH264Encoder.parseAvcCodecString(avcC)).isEqualTo("avc1.42C028")
+
+        // MediaFormat csd-0 extraction.
+        val format = MediaFormat.createVideoFormat(CleanRoomH264Encoder.MIME_TYPE_AVC, 540, 1200)
+        format.setByteBuffer("csd-0", annexB4)
+        assertThat(CleanRoomH264Encoder.parseAvcCodecString(format)).isEqualTo("avc1.640020")
+        assertThat(CleanRoomH264Encoder.parseAvcCodecString(null as MediaFormat?)).isNull()
+
+        // Envelope propagates the encoder's derived codecString.
+        val exporter = InMemoryLogRecordExporter.create()
+        val otel = OpenTelemetrySdk.builder()
+            .setLoggerProvider(
+                SdkLoggerProvider.builder()
+                    .addLogRecordProcessor(SimpleLogRecordProcessor.create(exporter))
+                    .build(),
+            )
+            .build()
+        val emitter = ReplayLogEmitter.create(otel, maxChunkBytes = 262_144)
+        val sink = Mp4VideoSink(
+            cacheDir = File(RuntimeEnvironment.getApplication().cacheDir, "mp4-codec-test"),
+            emitter = emitter,
+            config = ReplayConfiguration(enabled = true, segmentDurationMs = 5_000L),
+            encoderFactory = { file, w, h, _, _ ->
+                FakeVideoSegmentEncoder(file, w, h, codecString = "avc1.640020")
+            },
+            apiLevelProvider = { 33 },
+        )
+        sink.startSegment(sessionId = "sess-codec", segmentId = "seg-codec")
+        sink.onFrame(
+            CapturedFrame(
+                bitmap = Bitmap.createBitmap(540, 1200, Bitmap.Config.ARGB_8888),
+                timestampMs = 1_000L,
+                sourceWidth = 1080,
+                sourceHeight = 2400,
+                screenName = "MainActivity",
+            ),
+        )
+        sink.flush()
+
+        assertThat(exporter.finishedLogRecordItems).hasSize(1)
+        val payload = JSONObject(exporter.finishedLogRecordItems.first().bodyValue!!.asString())
+            .getJSONObject("data").getJSONObject("payload")
+        assertThat(payload.getString("codecs")).isEqualTo("avc1.640020")
     }
 }

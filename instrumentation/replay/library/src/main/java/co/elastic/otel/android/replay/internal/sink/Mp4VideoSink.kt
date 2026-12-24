@@ -102,7 +102,18 @@ internal class Mp4VideoSink(
             val height = frame.bitmap.height
             val current = activeEncoder
             if (current != null && (current.width != width || current.height != height)) {
-                finalizeActiveVideo()
+                val retained = lastFrameBitmap
+                if (retained != null && !retained.isRecycled && frame.timestampMs > lastFrameMs) {
+                    val tailPtsUs = ((frame.timestampMs - videoStartMs).coerceAtLeast(0L)) * 1000L
+                    encodeFrameTracked(current, retained, tailPtsUs)
+                    encoderSeededFromStaticRotation = false
+                    lastFrameMs = frame.timestampMs
+                    finalizeActiveVideo()
+                } else if (encoderSeededFromStaticRotation) {
+                    discardActiveVideo()
+                } else {
+                    finalizeActiveVideo()
+                }
             }
 
             val encoder = activeEncoder ?: openEncoder(width, height, frame.timestampMs) ?: return
@@ -114,7 +125,12 @@ internal class Mp4VideoSink(
             retainLastFrameBitmap(frame.bitmap)
 
             if (frame.timestampMs - videoStartMs >= config.segmentDurationMs) {
-                finalizeActiveVideo()
+                val retained = lastFrameBitmap
+                val canReseed = retained != null && !retained.isRecycled
+                finalizeActiveVideo(releaseRetainedBitmap = !canReseed)
+                if (canReseed) {
+                    reseedFromRetainedFrame(frame.timestampMs)
+                }
             }
         } catch (t: Throwable) {
             logger.debug("Failed to encode MP4 replay frame", t)
@@ -169,18 +185,27 @@ internal class Mp4VideoSink(
             }
             val canReseed = reseedNextSegment && retained != null && !retained.isRecycled
             finalizeActiveVideo(releaseRetainedBitmap = !canReseed)
-            if (canReseed && retained != null && !retained.isRecycled) {
-                val nextEncoder = openEncoder(retained.width, retained.height, targetEndMs)
-                if (nextEncoder != null) {
-                    encodeFrameTracked(nextEncoder, retained, 0L)
-                    encoderSeededFromStaticRotation = true
-                } else {
-                    releaseLastFrameBitmap()
-                }
+            if (canReseed) {
+                reseedFromRetainedFrame(targetEndMs)
             }
         } catch (t: Throwable) {
             logger.debug("Failed to finalize static MP4 replay segment", t)
             discardActiveVideo()
+        }
+    }
+
+    private fun reseedFromRetainedFrame(startTimestampMs: Long) {
+        val retained = lastFrameBitmap ?: return
+        if (retained.isRecycled) {
+            releaseLastFrameBitmap()
+            return
+        }
+        val nextEncoder = openEncoder(retained.width, retained.height, startTimestampMs)
+        if (nextEncoder != null) {
+            encodeFrameTracked(nextEncoder, retained, 0L)
+            encoderSeededFromStaticRotation = true
+        } else {
+            releaseLastFrameBitmap()
         }
     }
 
@@ -298,6 +323,7 @@ internal class Mp4VideoSink(
                 height = encoder.height,
                 frameCount = encoder.frameCount,
                 base64Data = base64Mp4,
+                codecs = encoder.codecString,
             )
             emitter.emitEvent(
                 sessionId = sessionId,
@@ -377,10 +403,11 @@ internal class Mp4VideoSink(
             height: Int,
             frameCount: Int,
             base64Data: String,
+            codecs: String = CleanRoomH264Encoder.DEFAULT_AVC_CODEC,
         ): String {
             return "{\"type\":$VIDEO_EVENT_TYPE,\"timestamp\":$startTimestampMs," +
                 "\"data\":{\"tag\":\"video\",\"payload\":{" +
-                "\"mime\":\"video/mp4\",\"codecs\":\"avc1.42E01E\"," +
+                "\"mime\":\"video/mp4\",\"codecs\":\"$codecs\"," +
                 "\"width\":$width,\"height\":$height," +
                 "\"startTimestamp\":$startTimestampMs,\"endTimestamp\":$endTimestampMs," +
                 "\"frameCount\":$frameCount,\"data\":\"$base64Data\"}}}"

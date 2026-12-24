@@ -31,6 +31,7 @@ import android.graphics.drawable.NinePatchDrawable
 import android.graphics.drawable.PictureDrawable
 import android.text.InputType
 import android.text.Spanned
+import android.text.method.PasswordTransformationMethod
 import android.text.style.DynamicDrawableSpan
 import android.view.SurfaceView
 import android.view.TextureView
@@ -192,7 +193,7 @@ internal object ViewMaskCollector {
 
         // 2. Password fields stay masked even inside an UNMASK subtree, if tagged UNMASK,
         //    or if listed in unmaskViewClasses.
-        if (clippedSelfRect != null && view is TextView && isPasswordInput(view.inputType)) {
+        if (clippedSelfRect != null && view is TextView && isPasswordView(view)) {
             out.add(clippedSelfRect)
             return
         }
@@ -799,6 +800,11 @@ internal object ViewMaskCollector {
             ceil(rectF.right).toInt(),
             ceil(rectF.bottom).toInt(),
         )
+    }
+
+    internal fun isPasswordView(textView: TextView): Boolean {
+        return isPasswordInput(textView.inputType) ||
+            textView.transformationMethod is PasswordTransformationMethod
     }
 
     internal fun isPasswordInput(inputType: Int): Boolean {

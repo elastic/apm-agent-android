@@ -186,6 +186,9 @@ internal class ReplayController(
 
     fun resume() {
         synchronized(lock) {
+            if (!manuallyPaused) {
+                return
+            }
             manuallyPaused = false
             if (active && sessionSampled && inForeground) {
                 recordingGeneration++
@@ -416,6 +419,9 @@ internal class ReplayController(
 
     private fun onForegroundChanged(foreground: Boolean) {
         synchronized(lock) {
+            if (inForeground == foreground) {
+                return
+            }
             inForeground = foreground
             if (!active) {
                 return

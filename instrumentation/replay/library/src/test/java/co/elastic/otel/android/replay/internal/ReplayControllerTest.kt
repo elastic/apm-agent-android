@@ -687,4 +687,51 @@ class ReplayControllerTest {
         activityController.pause().stop().destroy()
         watcher.close()
     }
+
+    @Test
+    fun `redundant resume while already recording does not advance recordingGeneration or drop in-flight frames`() {
+        val exporter = InMemoryLogRecordExporter.create()
+        val otel = OpenTelemetrySdk.builder()
+            .setLoggerProvider(
+                SdkLoggerProvider.builder()
+                    .addLogRecordProcessor(SimpleLogRecordProcessor.create(exporter))
+                    .build(),
+            )
+            .build()
+        val controller = ReplayController(
+            application = RuntimeEnvironment.getApplication(),
+            openTelemetry = otel,
+            sessionObserver = FakeSessionObserver("sess-redundant-resume"),
+            clockMs = { 10_000L },
+            sinkFactory = { _, emitter -> FakeReplaySink(emitter) },
+            apiLevelProvider = { 33 },
+        )
+
+        controller.updateConfiguration(ReplayConfiguration(enabled = true, sampleRate = 1.0))
+        assertThat(controller.isRecording()).isTrue()
+
+        val genBeforeResume = controller.getRecordingGeneration()
+        controller.resume()
+        assertThat(controller.getRecordingGeneration()).isEqualTo(genBeforeResume)
+
+        // An in-flight frame captured before the redundant resume() must still be accepted.
+        val bitmap = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+        controller.handleFrame(
+            CapturedFrame(
+                bitmap = bitmap,
+                timestampMs = 10_500L,
+                sourceWidth = 16,
+                sourceHeight = 16,
+                screenName = "MainActivity",
+                captureGeneration = genBeforeResume,
+            ),
+        )
+        controller.flush()
+        val videoEvents = exporter.finishedLogRecordItems.filter {
+            it.attributes.get(ReplayLogEmitter.ATTR_EVENT_TYPE) == Mp4VideoSink.VIDEO_EVENT_TYPE
+        }
+        assertThat(videoEvents).hasSize(1)
+
+        controller.close()
+    }
 }

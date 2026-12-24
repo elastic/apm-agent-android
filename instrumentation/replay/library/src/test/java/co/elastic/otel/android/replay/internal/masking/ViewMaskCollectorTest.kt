@@ -2301,6 +2301,47 @@ class ViewMaskCollectorTest {
     }
 
     @Test
+    fun `PasswordTransformationMethod stays masked inside UNMASK subtrees and with unmaskViewClasses`() {
+        val context = RuntimeEnvironment.getApplication()
+        val root = FrameLayout(context)
+        ElasticSessionReplay.unmaskView(root)
+
+        val passwordEdit = EditText(context).apply {
+            inputType = InputType.TYPE_CLASS_TEXT
+            transformationMethod = android.text.method.PasswordTransformationMethod.getInstance()
+            setText("hunter2")
+        }
+        ElasticSessionReplay.unmaskView(passwordEdit)
+
+        val passwordText = TextView(context).apply {
+            inputType = InputType.TYPE_CLASS_TEXT
+            transformationMethod = android.text.method.PasswordTransformationMethod.getInstance()
+            text = "pin-9876"
+        }
+
+        root.addView(passwordEdit)
+        root.addView(passwordText)
+        layoutView(root, 0, 0, 300, 200)
+        layoutView(passwordEdit, 10, 10, 200, 60)
+        layoutView(passwordText, 10, 80, 200, 130)
+
+        val masks = ViewMaskCollector.collect(
+            root,
+            ReplayConfiguration(
+                enabled = true,
+                maskAllText = false,
+                maskAllImages = false,
+                maskAllInputs = false,
+                unmaskViewClasses = setOf(TextView::class.java),
+            ),
+        )
+        assertThat(masks).containsExactlyInAnyOrder(
+            Rect(10, 10, 200, 60),
+            Rect(10, 80, 200, 130),
+        )
+    }
+
+    @Test
     fun `consumer-rules keeps CompoundButton getTextOn and getTextOff getters for minified releases`() {
         val rulesFile = java.io.File("consumer-rules.pro").takeIf { it.exists() }
             ?: java.io.File("instrumentation/replay/library/consumer-rules.pro")

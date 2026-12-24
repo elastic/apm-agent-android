@@ -32,6 +32,7 @@ import androidx.annotation.RequiresApi
 import co.elastic.otel.android.common.internal.logging.Elog
 import java.io.Closeable
 import java.io.File
+import java.nio.ByteBuffer
 import java.util.LinkedList
 import java.util.Locale
 
@@ -44,6 +45,8 @@ internal interface VideoSegmentEncoder : Closeable {
     val height: Int
     val frameCount: Int
     val outputFile: File
+    val codecString: String
+        get() = CleanRoomH264Encoder.DEFAULT_AVC_CODEC
 
     fun encodeFrame(bitmap: Bitmap, presentationTimeUs: Long)
 
@@ -75,6 +78,9 @@ internal class CleanRoomH264Encoder(
     override val height: Int = alignEven(requestedHeight)
     override var frameCount: Int = 0
         private set
+    override var codecString: String = DEFAULT_AVC_CODEC
+        private set
+    private var codecStringResolved: Boolean = false
 
     private val codec: MediaCodec
     private val inputSurface: Surface
@@ -202,7 +208,12 @@ internal class CleanRoomH264Encoder(
             dequeueNext = { codec.dequeueOutputBuffer(bufferInfo, timeoutUs) },
             onFormatChanged = {
                 if (!muxerStarted) {
-                    muxerTrackIndex = muxer.addTrack(codec.outputFormat)
+                    val outputFormat = codec.outputFormat
+                    parseAvcCodecString(outputFormat)?.let {
+                        codecString = it
+                        codecStringResolved = true
+                    }
+                    muxerTrackIndex = muxer.addTrack(outputFormat)
                     muxer.start()
                     muxerStarted = true
                 }
@@ -210,6 +221,15 @@ internal class CleanRoomH264Encoder(
             onOutputBuffer = { outputIndex ->
                 val encodedData = codec.getOutputBuffer(outputIndex)
                 val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                if (isConfig && encodedData != null && bufferInfo.size > 0 && !codecStringResolved) {
+                    val dup = encodedData.duplicate()
+                    dup.position(bufferInfo.offset)
+                    dup.limit(bufferInfo.offset + bufferInfo.size)
+                    parseAvcCodecString(dup)?.let {
+                        codecString = it
+                        codecStringResolved = true
+                    }
+                }
                 if (encodedData != null && bufferInfo.size > 0 && !isConfig && muxerStarted) {
                     encodedData.position(bufferInfo.offset)
                     encodedData.limit(bufferInfo.offset + bufferInfo.size)
@@ -258,12 +278,76 @@ internal class CleanRoomH264Encoder(
 
     companion object {
         const val MIME_TYPE_AVC = MediaFormat.MIMETYPE_VIDEO_AVC
+        internal const val DEFAULT_AVC_CODEC = "avc1.42E01E"
         private const val I_FRAME_INTERVAL_SECONDS = 5
         private const val FRAME_DRAIN_TIMEOUT_US = 10_000L
         private const val EOS_DRAIN_TIMEOUT_US = 100_000L
         private const val MAX_FRAME_DRAIN_ITERATIONS = 8
         private const val MAX_EOS_DRAIN_ITERATIONS = 10
         private const val MAX_EOS_TOTAL_ITERATIONS = 128
+
+        internal fun parseAvcCodecString(format: MediaFormat?): String? {
+            if (format == null) {
+                return null
+            }
+            val csd0 = try {
+                format.getByteBuffer("csd-0")
+            } catch (_: Throwable) {
+                null
+            }
+            return parseAvcCodecString(csd0)
+        }
+
+        internal fun parseAvcCodecString(buffer: ByteBuffer?): String? {
+            if (buffer == null || !buffer.hasRemaining()) {
+                return null
+            }
+            val dup = buffer.duplicate()
+            val bytes = ByteArray(dup.remaining())
+            dup.get(bytes)
+
+            // Scan Annex-B NAL units for SPS (type 7): profile_idc, constraint_set_flags, level_idc.
+            var i = 0
+            while (i + 3 < bytes.size) {
+                val nalStart = when {
+                    bytes[i] == 0.toByte() && bytes[i + 1] == 0.toByte() && bytes[i + 2] == 1.toByte() -> i + 3
+                    i + 4 < bytes.size &&
+                        bytes[i] == 0.toByte() &&
+                        bytes[i + 1] == 0.toByte() &&
+                        bytes[i + 2] == 0.toByte() &&
+                        bytes[i + 3] == 1.toByte() -> i + 4
+                    else -> -1
+                }
+                if (nalStart >= 0) {
+                    if (nalStart + 3 < bytes.size && (bytes[nalStart].toInt() and 0x1F) == 7) {
+                        return formatAvcCodec(
+                            bytes[nalStart + 1],
+                            bytes[nalStart + 2],
+                            bytes[nalStart + 3],
+                        )
+                    }
+                    i = nalStart
+                } else {
+                    i++
+                }
+            }
+
+            // Fallback: ISO/IEC 14496-15 AVCDecoderConfigurationRecord (avcC).
+            if (bytes.size >= 5 && bytes[0] == 1.toByte() && (bytes[4].toInt() and 0xFC) == 0xFC) {
+                return formatAvcCodec(bytes[1], bytes[2], bytes[3])
+            }
+            return null
+        }
+
+        private fun formatAvcCodec(profile: Byte, constraints: Byte, level: Byte): String {
+            return String.format(
+                Locale.US,
+                "avc1.%02X%02X%02X",
+                profile.toInt() and 0xFF,
+                constraints.toInt() and 0xFF,
+                level.toInt() and 0xFF,
+            )
+        }
 
         internal fun releasePartialResources(
             releaseSurface: (() -> Unit)?,

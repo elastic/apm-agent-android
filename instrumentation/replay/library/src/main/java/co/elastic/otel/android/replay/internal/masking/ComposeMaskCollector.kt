@@ -165,12 +165,12 @@ internal object ComposeMaskCollector {
         } else {
             inspectModifiers(node, layoutInfo)
         }
-        val shouldMask = if (nodeTag == ViewMaskCollector.TagOverride.UNMASK) {
+        val shouldMask = if (modifierFlags == null) {
             false
         } else {
             shouldMaskSemantics(semantics, config) ||
-                (config.maskAllText && modifierFlags!!.hasTextModifier) ||
-                (config.maskAllImages && modifierFlags!!.hasImagePainter)
+                (config.maskAllText && modifierFlags.hasTextModifier) ||
+                (config.maskAllImages && modifierFlags.hasImagePainter)
         }
 
         if (shouldMask) {
@@ -285,10 +285,13 @@ internal object ComposeMaskCollector {
 
     /**
      * Expands a masked Compose text node's rectangle when painted glyphs or text shadows can extend
-     * outside [LayoutCoordinates.boundsInWindow]. Uses [SemanticsActions.GetTextLayoutResult] to
-     * compute exact painted extents (visible-overflow line bounds and active `TextStyle`/`SpanStyle`
-     * shadows when Compose does not clip the canvas), or falls back to [clipRect] (fail-closed) if
-     * visible overflow or text shadows are present and exact extents cannot be determined.
+     * outside [LayoutCoordinates.boundsInWindow].
+     *
+     * For [TextOverflow.Visible], fails closed to [clipRect] whenever the painted extent cannot be
+     * proven to fit inside the node's layout bounds (including when `GetTextLayoutResult` is
+     * unavailable or `softWrap = false` causes `ParagraphLayoutCache.slowCreateTextLayoutResultOrNull`
+     * to return a wrapped synthetic layout). For active `TextStyle`/`SpanStyle` shadows, expands
+     * by shadow offset and blur radius (or fails closed to [clipRect] if extents cannot be mapped).
      */
     private fun expandForTextPaintBounds(
         baseRect: Rect?,
@@ -328,59 +331,41 @@ internal object ComposeMaskCollector {
                 if (!isVisibleOverflow && activeShadows.isEmpty()) {
                     continue
                 }
-                if (!result.hasVisualOverflow && result.lineCount == 0) {
+                if (isVisibleOverflow && !isVisibleOverflowProvenToFit(result, coords)) {
+                    return Rect(clipRect)
+                }
+                if (activeShadows.isEmpty()) {
+                    continue
+                }
+                if (result.lineCount == 0 && result.layoutInput.text.isEmpty()) {
                     continue
                 }
 
+                // Always expand for active shadows regardless of result.hasVisualOverflow/overflow:
+                // ParagraphLayoutCache.slowCreateTextLayoutResultOrNull() lays out its synthetic
+                // MultiParagraph with wider constraints than layoutSize, causing false-positive
+                // didOverflowWidth on fitting Text(String) whose draw() does not clip the canvas.
+                if (coords == null) {
+                    return Rect(clipRect)
+                }
                 val layoutWidth = result.size.width.toFloat()
                 val layoutHeight = result.size.height.toFloat()
                 var minLeft = 0f
                 var minTop = 0f
                 var maxRight = layoutWidth
                 var maxBottom = layoutHeight
-
-                if (isVisibleOverflow) {
-                    for (line in 0 until result.lineCount) {
-                        minLeft = min(minLeft, result.getLineLeft(line))
-                        minTop = min(minTop, result.getLineTop(line))
-                        maxRight = max(maxRight, result.getLineRight(line))
-                        maxBottom = max(maxBottom, result.getLineBottom(line))
-                    }
-                    val widthExtentMissing =
-                        result.didOverflowWidth && maxRight <= layoutWidth && minLeft >= 0f
-                    val heightExtentMissing =
-                        result.didOverflowHeight && maxBottom <= layoutHeight && minTop >= 0f
-                    if (widthExtentMissing || heightExtentMissing || coords == null) {
+                for (shadow in activeShadows) {
+                    val dx = shadow.offset.x
+                    val dy = shadow.offset.y
+                    val blur = shadow.blurRadius
+                    if (!dx.isFinite() || !dy.isFinite() || !blur.isFinite()) {
                         return Rect(clipRect)
                     }
-                }
-
-                val textLeft = minLeft
-                val textTop = minTop
-                val textRight = maxRight
-                val textBottom = maxBottom
-
-                // Always expand for active shadows regardless of result.hasVisualOverflow/overflow:
-                // ParagraphLayoutCache.slowCreateTextLayoutResultOrNull() lays out its synthetic
-                // MultiParagraph with wider constraints than layoutSize, causing false-positive
-                // didOverflowWidth on fitting Text(String) whose draw() does not clip the canvas.
-                if (activeShadows.isNotEmpty()) {
-                    if (coords == null) {
-                        return Rect(clipRect)
-                    }
-                    for (shadow in activeShadows) {
-                        val dx = shadow.offset.x
-                        val dy = shadow.offset.y
-                        val blur = shadow.blurRadius
-                        if (!dx.isFinite() || !dy.isFinite() || !blur.isFinite()) {
-                            return Rect(clipRect)
-                        }
-                        val pad = max(0f, blur)
-                        minLeft = min(minLeft, textLeft + dx - pad)
-                        minTop = min(minTop, textTop + dy - pad)
-                        maxRight = max(maxRight, textRight + dx + pad)
-                        maxBottom = max(maxBottom, textBottom + dy + pad)
-                    }
+                    val pad = max(0f, blur)
+                    minLeft = min(minLeft, dx - pad)
+                    minTop = min(minTop, dy - pad)
+                    maxRight = max(maxRight, layoutWidth + dx + pad)
+                    maxBottom = max(maxBottom, layoutHeight + dy + pad)
                 }
 
                 if (!minLeft.isFinite() || !minTop.isFinite() ||
@@ -390,9 +375,6 @@ internal object ComposeMaskCollector {
                 }
 
                 if (minLeft < 0f || minTop < 0f || maxRight > layoutWidth || maxBottom > layoutHeight) {
-                    if (coords == null) {
-                        return Rect(clipRect)
-                    }
                     val paintedRect = mapLocalBoxToRoot(
                         coords = coords,
                         left = minLeft,
@@ -428,16 +410,74 @@ internal object ComposeMaskCollector {
         return baseRect
     }
 
+    internal fun isVisibleOverflowProvenToFit(
+        result: TextLayoutResult,
+        coords: LayoutCoordinates?,
+    ): Boolean {
+        if (coords == null) {
+            return false
+        }
+        val layoutWidth = result.size.width.toFloat()
+        val layoutHeight = result.size.height.toFloat()
+        if (!layoutWidth.isFinite() || !layoutHeight.isFinite() ||
+            layoutWidth < 0f || layoutHeight < 0f
+        ) {
+            return false
+        }
+        if (result.lineCount == 0) {
+            return result.layoutInput.text.isEmpty()
+        }
+        if (result.didOverflowHeight) {
+            return false
+        }
+        val mpHeight = result.multiParagraph.height
+        if (!mpHeight.isFinite() || mpHeight > layoutHeight) {
+            return false
+        }
+        val maxIntrinsicWidth = try {
+            result.multiParagraph.intrinsics.maxIntrinsicWidth
+        } catch (_: Throwable) {
+            Float.NaN
+        }
+        // ParagraphLayoutCache.slowCreateTextLayoutResultOrNull() ignores softWrap = false and
+        // wraps its synthetic MultiParagraph into raw parent constraints, so didOverflowWidth can
+        // be false even when the drawn single line overflows horizontally. Conversely, when
+        // prevConstraints.maxWidth > layoutWidth on fitting short text, didOverflowWidth can be
+        // true even when maxIntrinsicWidth <= layoutWidth.
+        if (!result.layoutInput.softWrap) {
+            if (!maxIntrinsicWidth.isFinite() || maxIntrinsicWidth > layoutWidth) {
+                return false
+            }
+        } else if (result.didOverflowWidth) {
+            if (!maxIntrinsicWidth.isFinite() || maxIntrinsicWidth > layoutWidth) {
+                return false
+            }
+        }
+        for (line in 0 until result.lineCount) {
+            val left = result.getLineLeft(line)
+            val top = result.getLineTop(line)
+            val right = result.getLineRight(line)
+            val bottom = result.getLineBottom(line)
+            if (!left.isFinite() || !top.isFinite() || !right.isFinite() || !bottom.isFinite()) {
+                return false
+            }
+            if (left < 0f || top < 0f || right > layoutWidth || bottom > layoutHeight) {
+                return false
+            }
+        }
+        return true
+    }
+
     private fun collectActiveShadows(result: TextLayoutResult): List<Shadow> {
         val shadows = ArrayList<Shadow>(1)
         val styleShadow = result.layoutInput.style.shadow
-        if (styleShadow.isActiveShadow()) {
-            shadows.add(styleShadow!!)
+        if (styleShadow != null && styleShadow.isActiveShadow()) {
+            shadows.add(styleShadow)
         }
         for (range in result.layoutInput.text.spanStyles) {
             val spanShadow = range.item.shadow
-            if (spanShadow.isActiveShadow()) {
-                shadows.add(spanShadow!!)
+            if (spanShadow != null && spanShadow.isActiveShadow()) {
+                shadows.add(spanShadow)
             }
         }
         return shadows
@@ -600,7 +640,7 @@ internal object ComposeMaskCollector {
         )
     }
 
-    private fun isTextModifierOverflowVisible(modifier: Any): Boolean {
+    internal fun isTextModifierOverflowVisible(modifier: Any): Boolean {
         return try {
             val field = findField(modifier.javaClass, "overflow") ?: return true
             when (val value = field.get(modifier)) {
@@ -613,7 +653,7 @@ internal object ComposeMaskCollector {
         }
     }
 
-    private fun hasTextModifierShadowOrUnreadable(
+    internal fun hasTextModifierShadowOrUnreadable(
         modifier: Any,
         isAnnotated: Boolean,
     ): Boolean {
@@ -649,7 +689,7 @@ internal object ComposeMaskCollector {
     }
 
     // TextOverflow.Visible.value in androidx.compose.ui.text.style.TextOverflow (Clip=1, Ellipsis=2, Visible=3).
-    private const val TEXT_OVERFLOW_VISIBLE_VALUE = 3
+    internal const val TEXT_OVERFLOW_VISIBLE_VALUE = 3
 
     private fun getRootLayoutNode(composeView: View): Any? {
         val getRoot = findMethod(composeView.javaClass, "getRoot") ?: return null

@@ -63,6 +63,12 @@ data class ReplayConfiguration(
     val sampleRate: Double = DEFAULT_SAMPLE_RATE,
     val maxChunkBytes: Int = DEFAULT_MAX_CHUNK_BYTES,
     val maskViewClasses: Set<Class<out View>> = emptySet(),
+    /**
+     * View classes whose default `maskAll*` masking is suppressed on the matched view itself.
+     * Matching uses [Class.isInstance], so subclasses also match (for example,
+     * `TextView::class.java` also unmasks non-password `EditText`). Password inputs, opaque
+     * surfaces, [maskViewClasses], and `MASK` tags still take precedence.
+     */
     val unmaskViewClasses: Set<Class<out View>> = emptySet(),
 ) {
     internal val effectiveMaskViewClasses: Set<Class<out View>> =

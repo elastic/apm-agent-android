@@ -1,0 +1,551 @@
+/*
+ * Licensed to Elasticsearch B.V. under one or more contributor
+ * license agreements. See the NOTICE file distributed with
+ * this work for additional information regarding copyright
+ * ownership. Elasticsearch B.V. licenses this file to you under
+ * the Apache License, Version 2.0 (the "License"); you may
+ * not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *	http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package co.elastic.otel.android.replay.internal.masking
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
+import android.view.View
+import android.view.ViewGroup
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.Composer
+import androidx.compose.runtime.collection.MutableVector
+import androidx.compose.runtime.internal.composableLambdaInstance
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.layout.LayoutInfo
+import androidx.compose.ui.layout.ModifierInfo
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.semantics.SemanticsConfiguration
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.fragment.app.FragmentActivity
+import co.elastic.otel.android.replay.ReplayConfiguration
+import org.assertj.core.api.Assertions.assertThat
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class RealComposeMaskingTest {
+
+    @Test
+    fun `visible overflow plain String text inside 70dp Box fails closed to clipRect with zero leaked pixels`() {
+        val secret = "OVERFLOW-SECRET 4111-1111-2222-3333 CVV 987"
+        val result = renderAndMaskCompose(widthPx = 600, heightPx = 200) { composer, _ ->
+            composeBox(modifier = Modifier.fillMaxSize(), composer = composer) { outer, _ ->
+                composeBox(modifier = Modifier.width(70.dp), composer = outer) { inner, _ ->
+                    composeBasicText(
+                        text = secret,
+                        style = TextStyle(
+                            color = androidx.compose.ui.graphics.Color.Red,
+                            fontSize = 16.sp,
+                        ),
+                        overflow = TextOverflow.Visible,
+                        softWrap = false,
+                        composer = inner,
+                    )
+                }
+            }
+        }
+
+        assertThat(result.paintedPixelsBeforeMask).isGreaterThan(0)
+        assertThat(result.paintedPixelsOutsideBox(Rect(0, 0, 70, 200))).isGreaterThan(0)
+        assertThat(result.masks).contains(result.composeBounds)
+        assertThat(result.leakedPixelsAfterMask).isEqualTo(0)
+    }
+
+    @Test
+    fun `visible overflow plain String text in tall fillMaxHeight Box fails closed even when wrapped layout fits height`() {
+        val secret = "OVERFLOW-SECRET 4111-1111-2222-3333 CVV 987"
+        val result = renderAndMaskCompose(widthPx = 600, heightPx = 200) { composer, _ ->
+            composeBox(modifier = Modifier.fillMaxSize(), composer = composer) { outer, _ ->
+                composeBox(modifier = Modifier.size(70.dp, 200.dp), composer = outer) { inner, _ ->
+                    composeBasicText(
+                        text = secret,
+                        modifier = Modifier.fillMaxHeight(),
+                        style = TextStyle(
+                            color = androidx.compose.ui.graphics.Color.Red,
+                            fontSize = 16.sp,
+                        ),
+                        overflow = TextOverflow.Visible,
+                        softWrap = false,
+                        composer = inner,
+                    )
+                }
+            }
+        }
+
+        assertThat(result.paintedPixelsBeforeMask).isGreaterThan(0)
+        assertThat(result.paintedPixelsOutsideBox(Rect(0, 0, 70, 200))).isGreaterThan(0)
+        assertThat(result.masks).contains(result.composeBounds)
+        assertThat(result.leakedPixelsAfterMask).isEqualTo(0)
+    }
+
+    @Test
+    fun `visible overflow AnnotatedString text inside 70dp Box fails closed to clipRect with zero leaked pixels`() {
+        val secret = AnnotatedString("OVERFLOW-SECRET 4111-1111-2222-3333 CVV 987")
+        val result = renderAndMaskCompose(widthPx = 600, heightPx = 200) { composer, _ ->
+            composeBox(modifier = Modifier.fillMaxSize(), composer = composer) { outer, _ ->
+                composeBox(modifier = Modifier.width(70.dp), composer = outer) { inner, _ ->
+                    composeBasicAnnotatedText(
+                        text = secret,
+                        style = TextStyle(
+                            color = androidx.compose.ui.graphics.Color.Red,
+                            fontSize = 16.sp,
+                        ),
+                        overflow = TextOverflow.Visible,
+                        softWrap = false,
+                        composer = inner,
+                    )
+                }
+            }
+        }
+
+        assertThat(result.paintedPixelsBeforeMask).isGreaterThan(0)
+        assertThat(result.paintedPixelsOutsideBox(Rect(0, 0, 70, 200))).isGreaterThan(0)
+        assertThat(result.masks).contains(result.composeBounds)
+        assertThat(result.leakedPixelsAfterMask).isEqualTo(0)
+    }
+
+    @Test
+    fun `vertical visible overflow text fails closed to clipRect with zero leaked pixels`() {
+        val result = renderAndMaskCompose(widthPx = 400, heightPx = 200) { composer, _ ->
+            composeBox(modifier = Modifier.fillMaxSize(), composer = composer) { outer, _ ->
+                composeBox(modifier = Modifier.size(120.dp, 12.dp), composer = outer) { inner, _ ->
+                    composeBasicText(
+                        text = "LINE1\nLINE2\nSECRET_CVV_987",
+                        style = TextStyle(
+                            color = androidx.compose.ui.graphics.Color.Red,
+                            fontSize = 16.sp,
+                        ),
+                        overflow = TextOverflow.Visible,
+                        softWrap = true,
+                        composer = inner,
+                    )
+                }
+            }
+        }
+
+        assertThat(result.paintedPixelsBeforeMask).isGreaterThan(0)
+        assertThat(result.paintedPixelsOutsideBox(Rect(0, 0, 120, 12))).isGreaterThan(0)
+        assertThat(result.masks).contains(result.composeBounds)
+        assertThat(result.leakedPixelsAfterMask).isEqualTo(0)
+    }
+
+    @Test
+    fun `short fitting visible overflow text stays tightly masked without full clipRect blackout`() {
+        val result = renderAndMaskCompose(widthPx = 600, heightPx = 200) { composer, _ ->
+            composeBox(modifier = Modifier.fillMaxSize(), composer = composer) { outer, _ ->
+                composeBox(modifier = Modifier.width(200.dp), composer = outer) { inner, _ ->
+                    composeBasicText(
+                        text = "OK",
+                        style = TextStyle(
+                            color = androidx.compose.ui.graphics.Color.Red,
+                            fontSize = 16.sp,
+                        ),
+                        overflow = TextOverflow.Visible,
+                        softWrap = false,
+                        composer = inner,
+                    )
+                }
+            }
+        }
+
+        assertThat(result.paintedPixelsBeforeMask).isGreaterThan(0)
+        assertThat(result.masks).isNotEmpty()
+        assertThat(result.masks).doesNotContain(result.composeBounds)
+        assertThat(result.leakedPixelsAfterMask).isEqualTo(0)
+    }
+
+    @Test
+    fun `plain String text with TextStyle shadow expands mask over rendered shadow with zero leaked pixels`() {
+        val result = renderAndMaskCompose(widthPx = 400, heightPx = 200) { composer, _ ->
+            composeBox(modifier = Modifier.fillMaxSize(), composer = composer) { outer, _ ->
+                composeBasicText(
+                    text = "SHADOW_SECRET_4242",
+                    style = TextStyle(
+                        color = androidx.compose.ui.graphics.Color.Red,
+                        fontSize = 16.sp,
+                        shadow = Shadow(
+                            color = androidx.compose.ui.graphics.Color.Blue,
+                            offset = Offset(40f, 30f),
+                            blurRadius = 6f,
+                        ),
+                    ),
+                    overflow = TextOverflow.Clip,
+                    softWrap = true,
+                    composer = outer,
+                )
+            }
+        }
+
+        assertThat(result.paintedPixelsBeforeMask).isGreaterThan(0)
+        // Shadow offset (40, 30) paints well below the single-line text height (~20px).
+        assertThat(result.paintedPixelsOutsideBox(Rect(0, 0, 400, 25))).isGreaterThan(0)
+        assertThat(result.masks).isNotEmpty()
+        assertThat(result.masks).doesNotContain(result.composeBounds)
+        assertThat(result.leakedPixelsAfterMask).isEqualTo(0)
+    }
+
+    @Test
+    fun `Compose reflection contract matches real Compose classes, fields, methods, and TextOverflow constant`() {
+        // 1. TextOverflow.Visible constant matches ComposeMaskCollector.TEXT_OVERFLOW_VISIBLE_VALUE.
+        val valueField = TextOverflow::class.java.getDeclaredField("value").apply { isAccessible = true }
+        assertThat(valueField.getInt(TextOverflow.Visible))
+            .isEqualTo(ComposeMaskCollector.TEXT_OVERFLOW_VISIBLE_VALUE)
+        assertThat(valueField.getInt(TextOverflow.Clip))
+            .isNotEqualTo(ComposeMaskCollector.TEXT_OVERFLOW_VISIBLE_VALUE)
+        assertThat(valueField.getInt(TextOverflow.Ellipsis))
+            .isNotEqualTo(ComposeMaskCollector.TEXT_OVERFLOW_VISIBLE_VALUE)
+
+        // 2. AndroidComposeView & LayoutNode reflection hooks exist with expected return types.
+        val acvClass = Class.forName(ComposeMaskCollector.ANDROID_COMPOSE_VIEW_CLASS)
+        val getRoot = acvClass.getMethod("getRoot")
+        val layoutNodeClass = Class.forName("androidx.compose.ui.node.LayoutNode")
+        assertThat(getRoot.returnType).isEqualTo(layoutNodeClass)
+        assertThat(LayoutInfo::class.java.isAssignableFrom(layoutNodeClass)).isTrue()
+        assertThat(layoutNodeClass.getMethod("isTransparent").returnType)
+            .isEqualTo(Boolean::class.javaPrimitiveType)
+        assertThat(layoutNodeClass.getMethod("getSemanticsConfiguration").returnType)
+            .isEqualTo(SemanticsConfiguration::class.java)
+        assertThat(List::class.java.isAssignableFrom(layoutNodeClass.getMethod("getChildrenInfo").returnType))
+            .isTrue()
+        assertThat(layoutNodeClass.getMethod("getZSortedChildren").returnType)
+            .isEqualTo(MutableVector::class.java)
+        assertThat(List::class.java.isAssignableFrom(MutableVector::class.java.getMethod("asMutableList").returnType))
+            .isTrue()
+        assertThat(ModifierInfo::class.java.getMethod("getModifier").returnType)
+            .isEqualTo(Modifier::class.java)
+
+        // 3. PainterElement & all three Compose text modifier elements exist with expected fields.
+        assertThat(Class.forName("androidx.compose.ui.draw.PainterElement")).isNotNull()
+
+        val simpleClass = Class.forName("androidx.compose.foundation.text.modifiers.TextStringSimpleElement")
+        val annotatedClass = Class.forName("androidx.compose.foundation.text.modifiers.TextAnnotatedStringElement")
+        val selectableClass =
+            Class.forName("androidx.compose.foundation.text.modifiers.SelectableTextAnnotatedStringElement")
+
+        for (cls in listOf(simpleClass, annotatedClass, selectableClass)) {
+            assertThat(cls.getDeclaredField("overflow").type)
+                .describedAs("${cls.simpleName}.overflow")
+                .isEqualTo(Int::class.javaPrimitiveType)
+            assertThat(cls.getDeclaredField("style").type)
+                .describedAs("${cls.simpleName}.style")
+                .isEqualTo(TextStyle::class.java)
+        }
+        for (cls in listOf(annotatedClass, selectableClass)) {
+            assertThat(cls.getDeclaredField("text").type)
+                .describedAs("${cls.simpleName}.text")
+                .isEqualTo(AnnotatedString::class.java)
+        }
+
+        // 4. Exercise ComposeMaskCollector's reflective helpers directly on real modifier instances
+        // so any field rename fails loudly (assertFalse catches fail-closed true fallback).
+        val clipSimple = collectTextModifiers { composer, _ ->
+            composeBasicText(text = "plain", overflow = TextOverflow.Clip, composer = composer)
+        }.single()
+        assertThat(ComposeMaskCollector.isTextModifierOverflowVisible(clipSimple)).isFalse()
+        assertThat(ComposeMaskCollector.hasTextModifierShadowOrUnreadable(clipSimple, isAnnotated = false)).isFalse()
+
+        val visibleSimple = collectTextModifiers { composer, _ ->
+            composeBasicText(text = "visible", overflow = TextOverflow.Visible, composer = composer)
+        }.single()
+        assertThat(ComposeMaskCollector.isTextModifierOverflowVisible(visibleSimple)).isTrue()
+
+        val shadowedSimple = collectTextModifiers { composer, _ ->
+            composeBasicText(
+                text = "shadow",
+                style = TextStyle(shadow = Shadow(color = androidx.compose.ui.graphics.Color.Black, offset = Offset(4f, 4f))),
+                composer = composer,
+            )
+        }.single()
+        assertThat(ComposeMaskCollector.hasTextModifierShadowOrUnreadable(shadowedSimple, isAnnotated = false)).isTrue()
+
+        val plainAnnotated = collectTextModifiers { composer, _ ->
+            composeBasicAnnotatedText(text = AnnotatedString("plain"), overflow = TextOverflow.Clip, composer = composer)
+        }.single()
+        assertThat(ComposeMaskCollector.isTextModifierOverflowVisible(plainAnnotated)).isFalse()
+        assertThat(ComposeMaskCollector.hasTextModifierShadowOrUnreadable(plainAnnotated, isAnnotated = true)).isFalse()
+
+        val spanShadowAnnotated = collectTextModifiers { composer, _ ->
+            val spanned = buildAnnotatedString {
+                withStyle(SpanStyle(shadow = Shadow(color = androidx.compose.ui.graphics.Color.Black, offset = Offset(4f, 4f)))) {
+                    append("span-shadow")
+                }
+            }
+            composeBasicAnnotatedText(text = spanned, overflow = TextOverflow.Visible, composer = composer)
+        }.single()
+        assertThat(ComposeMaskCollector.isTextModifierOverflowVisible(spanShadowAnnotated)).isTrue()
+        assertThat(ComposeMaskCollector.hasTextModifierShadowOrUnreadable(spanShadowAnnotated, isAnnotated = true))
+            .isTrue()
+    }
+
+    private data class ComposeMaskRenderResult(
+        val composeBounds: Rect,
+        val masks: List<Rect>,
+        val rawBitmap: Bitmap,
+        val paintedPixelsBeforeMask: Int,
+        val leakedPixelsAfterMask: Int,
+    ) {
+        fun paintedPixelsOutsideBox(box: Rect): Int {
+            var count = 0
+            for (y in 0 until rawBitmap.height) {
+                for (x in 0 until rawBitmap.width) {
+                    if (!box.contains(x, y) && rawBitmap.getPixel(x, y) != Color.WHITE) {
+                        count++
+                    }
+                }
+            }
+            return count
+        }
+    }
+
+    private fun renderAndMaskCompose(
+        widthPx: Int,
+        heightPx: Int,
+        content: (Composer, Int) -> Unit,
+    ): ComposeMaskRenderResult {
+        val composeView = mountComposeView(widthPx, heightPx, content)
+
+        val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(Color.WHITE)
+        composeView.draw(canvas)
+
+        val rawCopy = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+        val paintedBefore = countNonWhitePixels(bitmap)
+
+        val masks = ViewMaskCollector.collect(composeView, ReplayConfiguration())
+        val maskPaint = Paint().apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+        }
+        for (rect in masks) {
+            canvas.drawRect(rect, maskPaint)
+        }
+
+        val leakedAfter = countNonWhitePixels(bitmap)
+        return ComposeMaskRenderResult(
+            composeBounds = Rect(0, 0, composeView.width, composeView.height),
+            masks = masks,
+            rawBitmap = rawCopy,
+            paintedPixelsBeforeMask = paintedBefore,
+            leakedPixelsAfterMask = leakedAfter,
+        )
+    }
+
+    private fun collectTextModifiers(content: (Composer, Int) -> Unit): List<Any> {
+        val composeView = mountComposeView(300, 100, content)
+        val acv = (composeView as ViewGroup).getChildAt(0)
+        val rootNode = acv.javaClass.getMethod("getRoot").invoke(acv)
+        val found = mutableListOf<Any>()
+        fun walk(node: Any?) {
+            if (node == null) return
+            val layoutInfo = node as? LayoutInfo
+            layoutInfo?.getModifierInfo()?.forEach { info ->
+                val name = info.modifier.javaClass.name
+                if (name.contains("TextStringSimpleElement") ||
+                    name.contains("TextAnnotatedStringElement") ||
+                    name.contains("SelectableTextAnnotatedStringElement")
+                ) {
+                    found.add(info.modifier)
+                }
+            }
+            val children = node.javaClass.getMethod("getChildrenInfo").invoke(node) as List<*>
+            for (child in children) {
+                walk(child)
+            }
+        }
+        walk(rootNode)
+        return found
+    }
+
+    private fun mountComposeView(
+        widthPx: Int,
+        heightPx: Int,
+        content: (Composer, Int) -> Unit,
+    ): ComposeView {
+        val activity = Robolectric.buildActivity(FragmentActivity::class.java).setup().get()
+        val composeView = ComposeView(activity)
+        composeView.layoutParams = ViewGroup.LayoutParams(widthPx, heightPx)
+        setComposeContent(composeView, content)
+        activity.setContentView(composeView)
+        Shadows.shadowOf(activity.mainLooper).idle()
+
+        composeView.measure(
+            View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(heightPx, View.MeasureSpec.EXACTLY),
+        )
+        composeView.layout(0, 0, widthPx, heightPx)
+        Shadows.shadowOf(activity.mainLooper).idle()
+        return composeView
+    }
+
+    private fun countNonWhitePixels(bitmap: Bitmap): Int {
+        val pixels = IntArray(bitmap.width * bitmap.height)
+        bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+        var count = 0
+        for (pixel in pixels) {
+            if (pixel != Color.WHITE) {
+                count++
+            }
+        }
+        return count
+    }
+
+    private fun setComposeContent(
+        composeView: ComposeView,
+        content: (Composer, Int) -> Unit,
+    ) {
+        val lambda = composableLambdaInstance(
+            key = 1001,
+            tracked = false,
+            block = object : Function2<Composer, Int, Unit> {
+                override fun invoke(composer: Composer, changed: Int) {
+                    content(composer, changed)
+                }
+            },
+        )
+        ComposeView::class.java.getMethod("setContent", Function2::class.java).invoke(composeView, lambda)
+    }
+
+    private fun composeBox(
+        modifier: Modifier,
+        composer: Composer,
+        content: (Composer, Int) -> Unit,
+    ) {
+        val boxLambda = composableLambdaInstance(
+            key = 1002,
+            tracked = false,
+            block = object : Function3<BoxScope, Composer, Int, Unit> {
+                override fun invoke(scope: BoxScope, c: Composer, changed: Int) {
+                    content(c, changed)
+                }
+            },
+        )
+        val boxKt = Class.forName("androidx.compose.foundation.layout.BoxKt")
+        boxKt.getMethod(
+            "Box",
+            Modifier::class.java,
+            Alignment::class.java,
+            Boolean::class.javaPrimitiveType,
+            Function3::class.java,
+            Composer::class.java,
+            Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType,
+        ).invoke(null, modifier, Alignment.TopStart, false, boxLambda, composer, 0, 0)
+    }
+
+    private fun composeBasicText(
+        text: String,
+        modifier: Modifier = Modifier,
+        style: TextStyle = TextStyle.Default,
+        onTextLayout: ((TextLayoutResult) -> Unit)? = null,
+        overflow: TextOverflow = TextOverflow.Clip,
+        softWrap: Boolean = true,
+        maxLines: Int = Int.MAX_VALUE,
+        minLines: Int = 1,
+        composer: Composer,
+    ) {
+        val overflowValue = TextOverflow::class.java.getDeclaredField("value").apply {
+            isAccessible = true
+        }.getInt(overflow)
+        val basicTextKt = Class.forName("androidx.compose.foundation.text.BasicTextKt")
+        val method = basicTextKt.declaredMethods.first {
+            it.name.startsWith("BasicText-") &&
+                it.parameterTypes.size == 12 &&
+                it.parameterTypes[0] == String::class.java
+        }
+        method.invoke(
+            null,
+            text,
+            modifier,
+            style,
+            onTextLayout,
+            overflowValue,
+            softWrap,
+            maxLines,
+            minLines,
+            null,
+            composer,
+            0,
+            0,
+        )
+    }
+
+    private fun composeBasicAnnotatedText(
+        text: AnnotatedString,
+        modifier: Modifier = Modifier,
+        style: TextStyle = TextStyle.Default,
+        onTextLayout: ((TextLayoutResult) -> Unit)? = null,
+        overflow: TextOverflow = TextOverflow.Clip,
+        softWrap: Boolean = true,
+        maxLines: Int = Int.MAX_VALUE,
+        minLines: Int = 1,
+        composer: Composer,
+    ) {
+        val overflowValue = TextOverflow::class.java.getDeclaredField("value").apply {
+            isAccessible = true
+        }.getInt(overflow)
+        val basicTextKt = Class.forName("androidx.compose.foundation.text.BasicTextKt")
+        val method = basicTextKt.declaredMethods.first {
+            it.name.startsWith("BasicText-") &&
+                it.parameterTypes.size == 13 &&
+                it.parameterTypes[0] == AnnotatedString::class.java
+        }
+        method.invoke(
+            null,
+            text,
+            modifier,
+            style,
+            onTextLayout,
+            overflowValue,
+            softWrap,
+            maxLines,
+            minLines,
+            emptyMap<String, Any>(),
+            null,
+            composer,
+            0,
+            0,
+        )
+    }
+}

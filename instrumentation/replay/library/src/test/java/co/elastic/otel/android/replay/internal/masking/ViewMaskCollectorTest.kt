@@ -1168,8 +1168,8 @@ class ViewMaskCollectorTest {
             out = out,
         )
         assertThat(out).hasSize(2)
-        // Visible-overflow text mask must extend well beyond layout right=50 (or fail closed to clipRect).
-        assertThat(out[0].right).isGreaterThan(50)
+        // Visible-overflow text whose painted extent cannot be proven to fit fails closed to clipRect.
+        assertThat(out[0]).isEqualTo(Rect(0, 0, 400, 300))
         // Clipped text mask must stay tight to its 40px layout bounds (10..50).
         assertThat(out[1]).isEqualTo(Rect(10, 80, 50, 110))
 

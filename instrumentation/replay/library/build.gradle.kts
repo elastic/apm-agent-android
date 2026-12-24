@@ -41,6 +41,7 @@ dependencies {
 
     testImplementation(libs.androidx.annotations)
     testImplementation(instrumentation.androidx.compose.ui)
+    testImplementation(instrumentation.androidx.compose.foundation)
     testImplementation(instrumentation.androidx.fragment)
     testImplementation(libs.robolectric)
     testImplementation(libs.opentelemetry.sdk)

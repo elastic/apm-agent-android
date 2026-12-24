@@ -281,6 +281,10 @@ internal class ReplayController(
 
     internal fun getFrameCapturerForTest(): FrameCapturer? = synchronized(lock) { frameCapturer }
 
+    internal fun getScreenNameTrackerForTest(): ScreenNameTracker? = synchronized(lock) { screenNameTracker }
+
+    internal fun getWindowWatcherForTest(): WindowWatcher? = synchronized(lock) { windowWatcher }
+
     internal fun awaitPendingTeardownForTest(timeoutMs: Long = FLUSH_TIMEOUT_MS): Boolean {
         val handle = synchronized(lock) { inFlightTeardown } ?: return true
         return awaitTeardownCompletion(handle, timeoutMs)
@@ -334,6 +338,8 @@ internal class ReplayController(
                     observedSessionId = null,
                 )
             } else {
+                screenNameTracker?.close()
+                screenNameTracker = null
                 existingTeardown = inFlightTeardown
             }
         }
@@ -355,16 +361,20 @@ internal class ReplayController(
             onDraw = { frameCapturer?.markDirty() },
             onRootRemoved = { frameCapturer?.markDirty() },
         )
-        val tracker = ScreenNameTracker(
+        val tracker = screenNameTracker ?: ScreenNameTracker(
             application = application,
             onForegroundChanged = { foreground -> onForegroundChanged(foreground) },
             onActivityWindowResumed = { decorView, _ ->
-                watcher.watchRootView(decorView)
-                frameCapturer?.markDirty()
+                val (activeWatcher, activeCapturer) = synchronized(lock) {
+                    windowWatcher to frameCapturer
+                }
+                activeWatcher?.watchRootView(decorView)
+                activeCapturer?.markDirty()
             },
             onActivityWindowDestroyed = { decorView, _ ->
                 if (decorView != null) {
-                    watcher.unwatchRootView(decorView)
+                    val activeWatcher = synchronized(lock) { windowWatcher }
+                    activeWatcher?.unwatchRootView(decorView)
                 }
             },
         )
@@ -389,6 +399,9 @@ internal class ReplayController(
 
         tracker.start()
         watcher.start()
+        tracker.getResumedActivityWindow()?.let { (decorView, _) ->
+            watcher.watchRootView(decorView)
+        }
         inForeground = detectCurrentForegroundState(watcher, tracker)
 
         sessionSubscription = sessionObserver?.addSessionRotationListener { rotatedSessionId ->
@@ -552,8 +565,12 @@ internal class ReplayController(
         windowWatcher?.close()
         windowWatcher = null
 
-        screenNameTracker?.close()
-        screenNameTracker = null
+        // Keep activity/window tracking alive across sink-only restarts because re-registering
+        // ActivityLifecycleCallbacks does not replay already-resumed activities.
+        if (!startAfterTeardown) {
+            screenNameTracker?.close()
+            screenNameTracker = null
+        }
 
         val handle = TeardownHandle(
             closingSink = sink,
@@ -612,6 +629,9 @@ internal class ReplayController(
                     if (shouldStart && !active) {
                         startLocked(config, initialSessionId)
                         startedNow = true
+                    } else if (!active) {
+                        screenNameTracker?.close()
+                        screenNameTracker = null
                     }
                 }
             }

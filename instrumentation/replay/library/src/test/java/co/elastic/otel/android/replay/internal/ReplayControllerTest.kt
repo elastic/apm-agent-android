@@ -1005,4 +1005,53 @@ class ReplayControllerTest {
         assertThat(lifecycleEvents).containsExactly("create-1", "close-start-1", "close-end-1", "create-2")
         controller.close()
     }
+
+    @Test
+    fun `sink-only restart preserves resumed activity window tracking and re-attaches draw listener`() {
+        val otel = OpenTelemetrySdk.builder()
+            .setLoggerProvider(SdkLoggerProvider.builder().build())
+            .build()
+        val controller = ReplayController(
+            application = RuntimeEnvironment.getApplication(),
+            openTelemetry = otel,
+            sessionObserver = FakeSessionObserver("00000000-0000-0000-0000-000000000001"),
+            sinkFactory = { _, emitter -> FakeReplaySink(emitter) },
+            apiLevelProvider = { 33 },
+        )
+
+        controller.updateConfiguration(
+            ReplayConfiguration.builder().setEnabled(true).setFrameRate(1).setVideoBitRate(250_000).build(),
+        )
+        val activityController = org.robolectric.Robolectric.buildActivity(ScreenNameTrackerTest.SampleActivity::class.java)
+            .setup()
+        val activity = activityController.get()
+        org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        val trackerBefore = controller.getScreenNameTrackerForTest()
+        assertThat(trackerBefore?.getResumedActivityWindow()).isEqualTo(activity.window.decorView to activity.window)
+        assertThat(trackerBefore?.getScreenName()).isEqualTo("SampleActivity")
+
+        // Change frameRate and videoBitRate while the activity remains resumed.
+        controller.updateConfiguration(
+            ReplayConfiguration.builder().setEnabled(true).setFrameRate(2).setVideoBitRate(500_000).build(),
+        )
+        assertThat(controller.awaitPendingTeardownForTest()).isTrue()
+        org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        assertThat(controller.isRecording()).isTrue()
+        val trackerAfter = controller.getScreenNameTrackerForTest()
+        assertThat(trackerAfter).isSameAs(trackerBefore)
+        assertThat(trackerAfter?.getResumedActivityWindow()).isEqualTo(activity.window.decorView to activity.window)
+        assertThat(trackerAfter?.getScreenName()).isEqualTo("SampleActivity")
+        assertThat(trackerAfter?.isInForeground()).isTrue()
+        assertThat(controller.getWindowWatcherForTest()?.trackedDrawListenerCount()).isGreaterThanOrEqualTo(1)
+
+        // Disabling replay cleanly closes and clears the lifecycle tracker.
+        controller.updateConfiguration(ReplayConfiguration.disabled())
+        assertThat(controller.awaitPendingTeardownForTest()).isTrue()
+        assertThat(controller.getScreenNameTrackerForTest()).isNull()
+
+        activityController.pause().stop().destroy()
+        controller.close()
+    }
 }

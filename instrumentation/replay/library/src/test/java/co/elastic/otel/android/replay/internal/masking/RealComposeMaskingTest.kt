@@ -25,9 +25,11 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.view.View
 import android.view.ViewGroup
+import android.widget.FrameLayout
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composer
@@ -37,6 +39,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.LayoutInfo
 import androidx.compose.ui.layout.ModifierInfo
 import androidx.compose.ui.platform.ComposeView
@@ -283,7 +286,8 @@ class RealComposeMaskingTest {
             composeBasicText(text = "plain", overflow = TextOverflow.Clip, composer = composer)
         }.single()
         assertThat(ComposeMaskCollector.isTextModifierOverflowVisible(clipSimple)).isFalse()
-        assertThat(ComposeMaskCollector.hasTextModifierShadowOrUnreadable(clipSimple, isAnnotated = false)).isFalse()
+        assertThat(ComposeMaskCollector.hasTextModifierPaintOutsetOrUnreadable(clipSimple, isAnnotated = false))
+            .isFalse()
 
         val visibleSimple = collectTextModifiers { composer, _ ->
             composeBasicText(text = "visible", overflow = TextOverflow.Visible, composer = composer)
@@ -297,13 +301,25 @@ class RealComposeMaskingTest {
                 composer = composer,
             )
         }.single()
-        assertThat(ComposeMaskCollector.hasTextModifierShadowOrUnreadable(shadowedSimple, isAnnotated = false)).isTrue()
+        assertThat(ComposeMaskCollector.hasTextModifierPaintOutsetOrUnreadable(shadowedSimple, isAnnotated = false))
+            .isTrue()
+
+        val strokedSimple = collectTextModifiers { composer, _ ->
+            composeBasicText(
+                text = "stroke",
+                style = TextStyle(drawStyle = Stroke(width = 20f)),
+                composer = composer,
+            )
+        }.single()
+        assertThat(ComposeMaskCollector.hasTextModifierPaintOutsetOrUnreadable(strokedSimple, isAnnotated = false))
+            .isTrue()
 
         val plainAnnotated = collectTextModifiers { composer, _ ->
             composeBasicAnnotatedText(text = AnnotatedString("plain"), overflow = TextOverflow.Clip, composer = composer)
         }.single()
         assertThat(ComposeMaskCollector.isTextModifierOverflowVisible(plainAnnotated)).isFalse()
-        assertThat(ComposeMaskCollector.hasTextModifierShadowOrUnreadable(plainAnnotated, isAnnotated = true)).isFalse()
+        assertThat(ComposeMaskCollector.hasTextModifierPaintOutsetOrUnreadable(plainAnnotated, isAnnotated = true))
+            .isFalse()
 
         val spanShadowAnnotated = collectTextModifiers { composer, _ ->
             val spanned = buildAnnotatedString {
@@ -314,8 +330,111 @@ class RealComposeMaskingTest {
             composeBasicAnnotatedText(text = spanned, overflow = TextOverflow.Visible, composer = composer)
         }.single()
         assertThat(ComposeMaskCollector.isTextModifierOverflowVisible(spanShadowAnnotated)).isTrue()
-        assertThat(ComposeMaskCollector.hasTextModifierShadowOrUnreadable(spanShadowAnnotated, isAnnotated = true))
+        assertThat(ComposeMaskCollector.hasTextModifierPaintOutsetOrUnreadable(spanShadowAnnotated, isAnnotated = true))
             .isTrue()
+    }
+
+    @Test
+    fun `wide stroke Compose text masks all painted outline pixels`() {
+        val result = renderAndMaskCompose(widthPx = 300, heightPx = 140) { composer, _ ->
+            composeBox(
+                modifier = Modifier.fillMaxSize().padding(30.dp),
+                composer = composer,
+            ) { c, _ ->
+                composeBasicText(
+                    text = "SECRET",
+                    modifier = Modifier.size(width = 140.dp, height = 40.dp),
+                    overflow = TextOverflow.Clip,
+                    style = TextStyle(
+                        color = androidx.compose.ui.graphics.Color.Black,
+                        fontSize = 24.sp,
+                        drawStyle = Stroke(width = 24f),
+                    ),
+                    composer = c,
+                )
+            }
+        }
+
+        assertThat(result.paintedPixelsBeforeMask).isGreaterThan(0)
+        assertThat(result.leakedPixelsAfterMask)
+            .describedAs("All wide-stroke Compose text outline pixels must be covered by masks")
+            .isEqualTo(0)
+    }
+
+    @Test
+    fun `narrow ComposeView in unclipped native parent masks overflowing Compose text outside host bounds`() {
+        val controller = Robolectric.buildActivity(FragmentActivity::class.java).setup()
+        val activity = controller.get()
+
+        val parentWidth = 360
+        val parentHeight = 120
+        val hostWidth = 60
+        val hostHeight = 80
+
+        val parent = FrameLayout(activity).apply {
+            clipChildren = false
+            clipToPadding = false
+        }
+        val composeView = ComposeView(activity).apply {
+            clipChildren = false
+            clipToPadding = false
+        }
+        setComposeContent(composeView) { composer, _ ->
+            composeBasicText(
+                text = "CONFIDENTIAL OVERFLOW OUTSIDE HOST",
+                modifier = Modifier.width(40.dp),
+                softWrap = false,
+                maxLines = 1,
+                overflow = TextOverflow.Visible,
+                style = TextStyle(
+                    color = androidx.compose.ui.graphics.Color.Black,
+                    fontSize = 18.sp,
+                ),
+                composer = composer,
+            )
+        }
+        parent.addView(composeView, FrameLayout.LayoutParams(hostWidth, hostHeight))
+        activity.setContentView(parent, ViewGroup.LayoutParams(parentWidth, parentHeight))
+        parent.measure(
+            View.MeasureSpec.makeMeasureSpec(parentWidth, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(parentHeight, View.MeasureSpec.EXACTLY),
+        )
+        parent.layout(0, 0, parentWidth, parentHeight)
+        Shadows.shadowOf(activity.mainLooper).idle()
+        composeView.clipChildren = false
+        (composeView.getChildAt(0) as? ViewGroup)?.clipChildren = false
+
+        val bitmap = Bitmap.createBitmap(parentWidth, parentHeight, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(Color.WHITE)
+        parent.draw(canvas)
+
+        val rawCopy = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+        val hostRect = Rect(0, 0, hostWidth, hostHeight)
+        var overflowPixels = 0
+        for (y in 0 until rawCopy.height) {
+            for (x in 0 until rawCopy.width) {
+                if (!hostRect.contains(x, y) && rawCopy.getPixel(x, y) != Color.WHITE) {
+                    overflowPixels++
+                }
+            }
+        }
+        assertThat(overflowPixels)
+            .describedAs("Overflowing Compose text must actually paint outside narrow host bounds")
+            .isGreaterThan(0)
+
+        val masks = ViewMaskCollector.collect(parent, ReplayConfiguration.builder().build())
+        val maskPaint = Paint().apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+        }
+        for (rect in masks) {
+            canvas.drawRect(rect, maskPaint)
+        }
+        val leakedAfter = countNonWhitePixels(bitmap)
+        assertThat(leakedAfter)
+            .describedAs("Effective native clip must mask overflowing Compose pixels outside host layout rect")
+            .isEqualTo(0)
     }
 
     private data class ComposeMaskRenderResult(

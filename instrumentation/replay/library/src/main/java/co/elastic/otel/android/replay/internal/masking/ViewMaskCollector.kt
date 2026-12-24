@@ -232,13 +232,16 @@ internal object ViewMaskCollector {
             }
         }
 
-        if (clippedSelfRect != null &&
+        val effectiveComposeClip = if (clippedToOwnBounds) clippedSelfRect else clipRect
+        if (effectiveComposeClip != null &&
+            !effectiveComposeClip.isEmpty &&
             view.javaClass.name == ComposeMaskCollector.ANDROID_COMPOSE_VIEW_CLASS
         ) {
             val sizeBeforeCompose = out.size
             ComposeMaskCollector.collect(
                 composeView = view,
-                composeBoundsInRoot = clippedSelfRect,
+                composeBoundsInRoot = clippedSelfRect ?: effectiveComposeClip,
+                effectiveClipInRoot = effectiveComposeClip,
                 rootOriginX = rootOriginX,
                 rootOriginY = rootOriginY,
                 config = config,
@@ -249,7 +252,7 @@ internal object ViewMaskCollector {
                 while (out.size > sizeBeforeCompose) {
                     out.removeAt(out.lastIndex)
                 }
-                out.add(clippedSelfRect)
+                out.add(effectiveComposeClip)
             }
             // Continue traversing ViewGroup children so native views hosted via Compose AndroidView
             // (WebView, EditText/password, ImageView, tagged views) are also masked.

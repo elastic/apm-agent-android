@@ -961,4 +961,62 @@ class Mp4VideoSinkTest {
         assertThat(exporter.finishedLogRecordItems).hasSize(1)
         sink.close()
     }
+
+    @Test
+    fun `segment durations and PTS offsets use monotonic clock unaffected by wall-clock jumps`() {
+        val exporter = InMemoryLogRecordExporter.create()
+        val otel = OpenTelemetrySdk.builder()
+            .setLoggerProvider(
+                SdkLoggerProvider.builder()
+                    .addLogRecordProcessor(SimpleLogRecordProcessor.create(exporter))
+                    .build(),
+            )
+            .build()
+        val emitter = ReplayLogEmitter.create(otel, maxChunkBytes = 262_144)
+        val wallMs = AtomicLong(1_700_000_000_000L)
+        val monoMs = AtomicLong(10_000L)
+        val encoders = mutableListOf<FakeVideoSegmentEncoder>()
+
+        val sink = Mp4VideoSink(
+            cacheDir = File(RuntimeEnvironment.getApplication().cacheDir, "mp4-monotonic-test"),
+            emitter = emitter,
+            config = ReplayConfiguration.builder().setEnabled(true).setSegmentDurationMs(15_000L).build(),
+            encoderFactory = { file, w, h, _, _ ->
+                FakeVideoSegmentEncoder(file, w, h).also { encoders.add(it) }
+            },
+            apiLevelProvider = { 33 },
+            scheduler = Handler(Looper.getMainLooper()),
+            clockMs = { wallMs.get() },
+            monotonicClockMs = { monoMs.get() },
+        )
+
+        sink.startSegment("sess-mono", "seg-mono")
+        sink.onFrame(
+            CapturedFrame(
+                bitmap = Bitmap.createBitmap(180, 320, Bitmap.Config.ARGB_8888),
+                timestampMs = wallMs.get(),
+                monotonicTimestampMs = monoMs.get(),
+                sourceWidth = 360,
+                sourceHeight = 640,
+                screenName = "Main",
+            ),
+        )
+
+        // Device wall clock jumps forward by 1 hour while only 3s of monotonic time elapsed.
+        wallMs.addAndGet(3_600_000L)
+        monoMs.addAndGet(3_000L)
+        sink.flush()
+
+        assertThat(exporter.finishedLogRecordItems).hasSize(1)
+        val payload = JSONObject(exporter.finishedLogRecordItems.first().bodyValue!!.asString())
+            .getJSONObject("data").getJSONObject("payload")
+        assertThat(payload.getLong("startTimestamp")).isEqualTo(1_700_000_000_000L)
+        assertThat(payload.getLong("endTimestamp")).isEqualTo(1_700_000_003_000L)
+        assertThat(encoders.single().recordedPtsUs).containsExactly(
+            0L,
+            3_000_000L,
+            3_000_000L + Mp4VideoSink.TAIL_CLOSER_DELTA_US,
+        )
+        sink.close()
+    }
 }

@@ -40,16 +40,22 @@ object ElasticSessionReplay {
     @Volatile
     private var configuration: ReplayConfiguration = ReplayConfiguration.disabled()
 
+    private var configurationVersion: Long = 0L
+
     @Volatile
     private var controller: ReplayController? = null
 
     @JvmStatic
     fun configure(configuration: ReplayConfiguration) {
-        val currentController = synchronized(stateLock) {
+        val currentController: ReplayController?
+        val version: Long
+        synchronized(stateLock) {
             this.configuration = configuration
-            controller
+            configurationVersion++
+            version = configurationVersion
+            currentController = controller
         }
-        currentController?.updateConfiguration(configuration)
+        currentController?.updateConfiguration(configuration, version)
     }
 
     @JvmStatic
@@ -89,12 +95,15 @@ object ElasticSessionReplay {
     fun isRecording(): Boolean = controller?.isRecording() == true
 
     internal fun attachController(controller: ReplayController) {
-        val currentConfig = synchronized(stateLock) {
+        val currentConfig: ReplayConfiguration
+        val version: Long
+        synchronized(stateLock) {
             this.controller = controller
-            configuration
+            currentConfig = configuration
+            version = configurationVersion
         }
         if (currentConfig.enabled) {
-            controller.updateConfiguration(currentConfig)
+            controller.updateConfiguration(currentConfig, version)
         }
     }
 

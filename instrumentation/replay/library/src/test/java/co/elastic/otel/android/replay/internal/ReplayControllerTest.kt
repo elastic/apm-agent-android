@@ -917,4 +917,92 @@ class ReplayControllerTest {
         assertThat(pauseFlushIndex).isGreaterThan(frameIndex)
         controller.close()
     }
+
+    @Test
+    fun `ignores stale configuration version so older enabled config cannot override newer opt-out`() {
+        val otel = OpenTelemetrySdk.builder()
+            .setLoggerProvider(SdkLoggerProvider.builder().build())
+            .build()
+        val controller = ReplayController(
+            application = RuntimeEnvironment.getApplication(),
+            openTelemetry = otel,
+            sessionObserver = FakeSessionObserver("00000000-0000-0000-0000-000000000001"),
+            sinkFactory = { _, emitter -> FakeReplaySink(emitter) },
+            apiLevelProvider = { 33 },
+        )
+
+        // Newer opt-out (version 2) arrives before an older enabled snapshot (version 1).
+        controller.updateConfiguration(ReplayConfiguration.disabled(), version = 2L)
+        assertThat(controller.isRecording()).isFalse()
+
+        controller.updateConfiguration(ReplayConfiguration.builder().setEnabled(true).build(), version = 1L)
+        assertThat(controller.isRecording()).isFalse()
+
+        // Newer version 3 applies normally.
+        controller.updateConfiguration(ReplayConfiguration.builder().setEnabled(true).build(), version = 3L)
+        assertThat(controller.isRecording()).isTrue()
+
+        controller.close()
+    }
+
+    @Test
+    fun `sync teardown waits for old sink close even if caller wait is interrupted`() {
+        val otel = OpenTelemetrySdk.builder()
+            .setLoggerProvider(SdkLoggerProvider.builder().build())
+            .build()
+        val lifecycleEvents = CopyOnWriteArrayList<String>()
+        val closeEntered = java.util.concurrent.CountDownLatch(1)
+        val allowCloseFinish = java.util.concurrent.CountDownLatch(1)
+        val sinkNumber = AtomicInteger(0)
+
+        val controller = ReplayController(
+            application = RuntimeEnvironment.getApplication(),
+            openTelemetry = otel,
+            sessionObserver = FakeSessionObserver("00000000-0000-0000-0000-000000000001"),
+            sinkFactory = { _, _ ->
+                val id = sinkNumber.incrementAndGet()
+                lifecycleEvents.add("create-$id")
+                object : ReplaySink {
+                    override val format: String = ReplayLogEmitter.FORMAT_MP4_H264
+                    override fun startSegment(sessionId: String?, segmentId: String) = Unit
+                    override fun onFrame(frame: CapturedFrame) {
+                        frame.bitmap.recycle()
+                    }
+                    override fun flush() = Unit
+                    override fun close() {
+                        lifecycleEvents.add("close-start-$id")
+                        if (id == 1) {
+                            closeEntered.countDown()
+                            allowCloseFinish.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                        }
+                        lifecycleEvents.add("close-end-$id")
+                    }
+                }
+            },
+            apiLevelProvider = { 33 },
+            isMainThread = { false },
+        )
+
+        controller.updateConfiguration(ReplayConfiguration.builder().setEnabled(true).setFrameRate(1).build())
+
+        val callerDone = java.util.concurrent.CountDownLatch(1)
+        val bgCaller = Thread {
+            controller.updateConfiguration(ReplayConfiguration.builder().setEnabled(true).setFrameRate(2).build())
+            callerDone.countDown()
+        }
+        bgCaller.start()
+        assertThat(closeEntered.await(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue()
+
+        // Interrupt the background caller while sink-1 is still closing.
+        bgCaller.interrupt()
+        assertThat(callerDone.await(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue()
+
+        // Replacement sink-2 must STILL not have been created until sink-1 finishes closing.
+        assertThat(lifecycleEvents).containsExactly("create-1", "close-start-1")
+
+        allowCloseFinish.countDown()
+        assertThat(controller.awaitPendingTeardownForTest(5_000L)).isTrue()
+        assertThat(lifecycleEvents).containsExactly("create-1", "close-start-1", "close-end-1", "create-2")
+        controller.close()
+    }
 }

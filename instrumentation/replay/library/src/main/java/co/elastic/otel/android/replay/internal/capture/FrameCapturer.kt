@@ -23,6 +23,7 @@ import android.graphics.Rect
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Choreographer
 import android.view.PixelCopy
 import android.view.View
@@ -49,6 +50,7 @@ internal data class CapturedFrame(
     val sourceHeight: Int,
     val screenName: String?,
     val captureGeneration: Long = 0L,
+    val monotonicTimestampMs: Long = timestampMs,
 )
 
 /**
@@ -62,6 +64,7 @@ internal class FrameCapturer(
     private val screenNameProvider: () -> String?,
     private val onFrameCaptured: (CapturedFrame) -> Unit,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val monotonicClockMs: () -> Long = { SystemClock.elapsedRealtime() },
     private val recordingGenerationProvider: () -> Long = { 0L },
 ) : Closeable {
 
@@ -248,6 +251,7 @@ internal class FrameCapturer(
 
         if (isWindowSecure(window)) {
             val timestampMs = clockMs()
+            val monotonicTimestampMs = monotonicClockMs()
             val screenName = screenNameProvider()
             if (!workerHandler.post {
                     try {
@@ -258,6 +262,7 @@ internal class FrameCapturer(
                         deliverIfChanged(
                             bitmap = secureBitmap,
                             timestampMs = timestampMs,
+                            monotonicTimestampMs = monotonicTimestampMs,
                             sourceWidth = sourceWidth,
                             sourceHeight = sourceHeight,
                             screenName = screenName,
@@ -361,6 +366,7 @@ internal class FrameCapturer(
         }
 
         val timestampMs = clockMs()
+        val monotonicTimestampMs = monotonicClockMs()
         val screenName = screenNameProvider()
 
         try {
@@ -399,6 +405,7 @@ internal class FrameCapturer(
                                 deliverIfChanged(
                                     bitmap = bitmap,
                                     timestampMs = timestampMs,
+                                    monotonicTimestampMs = monotonicTimestampMs,
                                     sourceWidth = sourceWidth,
                                     sourceHeight = sourceHeight,
                                     screenName = screenName,
@@ -433,6 +440,7 @@ internal class FrameCapturer(
         screenName: String?,
         captureGeneration: Long = 0L,
         expectedCapturerGeneration: Long? = null,
+        monotonicTimestampMs: Long = timestampMs,
     ): Boolean {
         val width = bitmap.width
         val height = bitmap.height
@@ -479,6 +487,7 @@ internal class FrameCapturer(
                 sourceHeight = sourceHeight,
                 screenName = screenName,
                 captureGeneration = captureGeneration,
+                monotonicTimestampMs = monotonicTimestampMs,
             ),
         )
         return true

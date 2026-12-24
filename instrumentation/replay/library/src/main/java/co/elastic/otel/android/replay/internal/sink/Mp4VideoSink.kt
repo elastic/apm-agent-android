@@ -45,6 +45,7 @@ internal class Mp4VideoSink(
     private val apiLevelProvider: () -> Int = { Build.VERSION.SDK_INT },
     private val scheduler: Handler? = null,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val monotonicClockMs: () -> Long = clockMs,
 ) : ReplaySink {
 
     internal fun interface EncoderFactory {
@@ -68,8 +69,9 @@ internal class Mp4VideoSink(
     private var activeInputWidth: Int = 0
     private var activeInputHeight: Int = 0
     private var videoStartMs: Long = 0L
-    private var videoOpenClockMs: Long = 0L
-    private var lastFrameMs: Long = 0L
+    private var videoStartMonotonicMs: Long = 0L
+    private var videoOpenMonotonicMs: Long = 0L
+    private var lastFrameMonotonicMs: Long = 0L
     private var previousFramePtsUs: Long = -1L
     private var lastFramePtsUs: Long = -1L
     private var lastScreenName: String? = null
@@ -103,14 +105,15 @@ internal class Mp4VideoSink(
 
             val width = frame.bitmap.width
             val height = frame.bitmap.height
+            val frameMonotonicMs = frame.monotonicTimestampMs
             val current = activeEncoder
             if (current != null && (activeInputWidth != width || activeInputHeight != height)) {
                 val retained = lastFrameBitmap
-                if (retained != null && !retained.isRecycled && frame.timestampMs > lastFrameMs) {
-                    val tailPtsUs = ((frame.timestampMs - videoStartMs).coerceAtLeast(0L)) * 1000L
+                if (retained != null && !retained.isRecycled && frameMonotonicMs > lastFrameMonotonicMs) {
+                    val tailPtsUs = ((frameMonotonicMs - videoStartMonotonicMs).coerceAtLeast(0L)) * 1000L
                     encodeFrameTracked(current, retained, tailPtsUs)
                     encoderSeededFromStaticRotation = false
-                    lastFrameMs = frame.timestampMs
+                    lastFrameMonotonicMs = frameMonotonicMs
                     finalizeActiveVideo()
                 } else if (encoderSeededFromStaticRotation) {
                     discardActiveVideo()
@@ -119,25 +122,28 @@ internal class Mp4VideoSink(
                 }
             }
 
-            val encoder = activeEncoder ?: openEncoder(width, height, frame.timestampMs) ?: run {
-                lastScreenName = frame.screenName
-                retainLastFrameBitmap(frame.bitmap)
-                scheduleEncoderRetry()
-                return
-            }
-            val ptsUs = ((frame.timestampMs - videoStartMs).coerceAtLeast(0L)) * 1000L
+            val encoder = activeEncoder
+                ?: openEncoder(width, height, frame.timestampMs, frameMonotonicMs)
+                ?: run {
+                    lastScreenName = frame.screenName
+                    retainLastFrameBitmap(frame.bitmap)
+                    scheduleEncoderRetry()
+                    return
+                }
+            val ptsUs = ((frameMonotonicMs - videoStartMonotonicMs).coerceAtLeast(0L)) * 1000L
             encodeFrameTracked(encoder, frame.bitmap, ptsUs)
             encoderSeededFromStaticRotation = false
-            lastFrameMs = frame.timestampMs
+            lastFrameMonotonicMs = frameMonotonicMs
             lastScreenName = frame.screenName
             retainLastFrameBitmap(frame.bitmap)
 
-            if (frame.timestampMs - videoStartMs >= config.segmentDurationMs) {
+            if (frameMonotonicMs - videoStartMonotonicMs >= config.segmentDurationMs) {
                 val retained = lastFrameBitmap
                 val canReseed = retained != null && !retained.isRecycled
+                val nextStartEpochMs = videoStartMs + (frameMonotonicMs - videoStartMonotonicMs).coerceAtLeast(0L)
                 finalizeActiveVideo(releaseRetainedBitmap = !canReseed)
                 if (canReseed) {
-                    reseedFromRetainedFrame(frame.timestampMs)
+                    reseedFromRetainedFrame(nextStartEpochMs, frameMonotonicMs)
                 }
             }
         } catch (t: Throwable) {
@@ -150,23 +156,23 @@ internal class Mp4VideoSink(
 
     override fun flush() {
         cancelPendingEncoderRetry(releaseRetained = activeEncoder == null)
-        finalizeWithStaticTail(minimumEndMs = null)
+        finalizeWithStaticTail(minimumDurationMs = null)
     }
 
     override fun close() {
         cancelPendingEncoderRetry(releaseRetained = activeEncoder == null)
-        finalizeWithStaticTail(minimumEndMs = null)
+        finalizeWithStaticTail(minimumDurationMs = null)
     }
 
     private fun onSegmentTimerFired() {
         finalizeWithStaticTail(
-            minimumEndMs = videoStartMs + config.segmentDurationMs,
+            minimumDurationMs = config.segmentDurationMs,
             reseedNextSegment = true,
         )
     }
 
     private fun finalizeWithStaticTail(
-        minimumEndMs: Long?,
+        minimumDurationMs: Long?,
         reseedNextSegment: Boolean = false,
     ) {
         val encoder = activeEncoder ?: return
@@ -175,24 +181,26 @@ internal class Mp4VideoSink(
             return
         }
         try {
-            val elapsedMs = (clockMs() - videoOpenClockMs).coerceAtLeast(0L)
-            val clockEndMs = videoStartMs + elapsedMs
-            val targetEndMs = if (minimumEndMs != null) maxOf(clockEndMs, minimumEndMs) else clockEndMs
+            val elapsedMs = (monotonicClockMs() - videoOpenMonotonicMs).coerceAtLeast(0L)
+            val targetDurationMs = if (minimumDurationMs != null) maxOf(elapsedMs, minimumDurationMs) else elapsedMs
+            val targetMonotonicMs = videoStartMonotonicMs + targetDurationMs
             val retained = lastFrameBitmap
-            val minDeltaMs = if (minimumEndMs != null) 1L else MIN_STATIC_FLUSH_REPEAT_MS
-            if (retained != null && !retained.isRecycled && targetEndMs - lastFrameMs >= minDeltaMs) {
-                val ptsUs = ((targetEndMs - videoStartMs).coerceAtLeast(0L)) * 1000L
+            val minDeltaMs = if (minimumDurationMs != null) 1L else MIN_STATIC_FLUSH_REPEAT_MS
+            if (retained != null && !retained.isRecycled && targetMonotonicMs - lastFrameMonotonicMs >= minDeltaMs) {
+                val ptsUs = targetDurationMs * 1000L
                 encodeFrameTracked(encoder, retained, ptsUs)
                 encoderSeededFromStaticRotation = false
-                lastFrameMs = targetEndMs
+                lastFrameMonotonicMs = targetMonotonicMs
             } else if (encoderSeededFromStaticRotation) {
                 discardActiveVideo()
                 return
             }
             val canReseed = reseedNextSegment && retained != null && !retained.isRecycled
+            val nextStartEpochMs = videoStartMs + (lastFrameMonotonicMs - videoStartMonotonicMs).coerceAtLeast(0L)
+            val nextStartMonotonicMs = lastFrameMonotonicMs
             finalizeActiveVideo(releaseRetainedBitmap = !canReseed)
             if (canReseed) {
-                reseedFromRetainedFrame(targetEndMs)
+                reseedFromRetainedFrame(nextStartEpochMs, nextStartMonotonicMs)
             }
         } catch (t: Throwable) {
             logger.debug("Failed to finalize static MP4 replay segment", t)
@@ -200,13 +208,13 @@ internal class Mp4VideoSink(
         }
     }
 
-    private fun reseedFromRetainedFrame(startTimestampMs: Long) {
+    private fun reseedFromRetainedFrame(startTimestampMs: Long, startMonotonicMs: Long) {
         val retained = lastFrameBitmap ?: return
         if (retained.isRecycled) {
             releaseLastFrameBitmap()
             return
         }
-        val nextEncoder = openEncoder(retained.width, retained.height, startTimestampMs)
+        val nextEncoder = openEncoder(retained.width, retained.height, startTimestampMs, startMonotonicMs)
         if (nextEncoder != null) {
             encodeFrameTracked(nextEncoder, retained, 0L)
             encoderSeededFromStaticRotation = true
@@ -248,7 +256,7 @@ internal class Mp4VideoSink(
             releaseLastFrameBitmap()
             return
         }
-        val nextEncoder = openEncoder(retained.width, retained.height, clockMs())
+        val nextEncoder = openEncoder(retained.width, retained.height, clockMs(), monotonicClockMs())
         if (nextEncoder != null) {
             try {
                 encodeFrameTracked(nextEncoder, retained, 0L)
@@ -280,7 +288,12 @@ internal class Mp4VideoSink(
         lastFrameBitmap = null
     }
 
-    private fun openEncoder(width: Int, height: Int, startTimestampMs: Long): VideoSegmentEncoder? {
+    private fun openEncoder(
+        width: Int,
+        height: Int,
+        startTimestampMs: Long,
+        startMonotonicMs: Long,
+    ): VideoSegmentEncoder? {
         val dir = File(cacheDir, REPLAY_CACHE_SUBDIR)
         if (!dir.exists()) {
             dir.mkdirs()
@@ -300,8 +313,9 @@ internal class Mp4VideoSink(
             encoderRetryAttempts = 0
             scheduler?.removeCallbacks(encoderRetryRunnable)
             videoStartMs = startTimestampMs
-            videoOpenClockMs = clockMs()
-            lastFrameMs = startTimestampMs
+            videoStartMonotonicMs = startMonotonicMs
+            videoOpenMonotonicMs = monotonicClockMs()
+            lastFrameMonotonicMs = startMonotonicMs
             previousFramePtsUs = -1L
             lastFramePtsUs = -1L
             scheduler?.removeCallbacks(rotationRunnable)
@@ -361,7 +375,7 @@ internal class Mp4VideoSink(
         activeInputHeight = 0
         val outputFile = encoder.outputFile
         val startMs = videoStartMs
-        val endMs = lastFrameMs.coerceAtLeast(startMs)
+        val endMs = startMs + (lastFrameMonotonicMs - videoStartMonotonicMs).coerceAtLeast(0L)
         val screenName = lastScreenName
         val currentSegmentId = segmentId
         try {

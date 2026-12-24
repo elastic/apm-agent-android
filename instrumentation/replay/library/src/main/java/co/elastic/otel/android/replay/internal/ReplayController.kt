@@ -24,6 +24,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.SystemClock
 import android.view.View
 import android.view.Window
 import co.elastic.otel.android.common.internal.logging.Elog
@@ -51,6 +52,7 @@ internal class ReplayController(
     private val openTelemetry: OpenTelemetry,
     private val sessionObserver: SessionObserver?,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val monotonicClockMs: () -> Long = { SystemClock.elapsedRealtime() },
     private val segmentIdGenerator: () -> String = { UUID.randomUUID().toString() },
     private val sinkFactory: ((ReplayConfiguration, ReplayLogEmitter) -> ReplaySink)? = null,
     private val apiLevelProvider: () -> Int = { Build.VERSION.SDK_INT },
@@ -83,8 +85,9 @@ internal class ReplayController(
     private var inFlightTeardown: TeardownHandle? = null
     private var pendingStartAfterTeardown: Boolean = false
     private var pendingObservedSessionId: String? = null
+    private var lastAppliedConfigVersion: Long = 0L
 
-    fun updateConfiguration(newConfig: ReplayConfiguration) {
+    fun updateConfiguration(newConfig: ReplayConfiguration, version: Long = 0L) {
         if (closed.get()) {
             return
         }
@@ -101,6 +104,12 @@ internal class ReplayController(
         synchronized(lock) {
             if (closed.get()) {
                 return
+            }
+            if (version > 0L) {
+                if (version < lastAppliedConfigVersion) {
+                    return
+                }
+                lastAppliedConfigVersion = version
             }
             val previousConfig = config
             val sinkConfigChanged = config.maxChunkBytes != newConfig.maxChunkBytes ||
@@ -365,6 +374,7 @@ internal class ReplayController(
             screenNameProvider = { tracker.getScreenName() },
             onFrameCaptured = { frame -> handleFrame(frame) },
             clockMs = clockMs,
+            monotonicClockMs = monotonicClockMs,
             recordingGenerationProvider = { getRecordingGeneration() },
         )
 
@@ -486,6 +496,7 @@ internal class ReplayController(
             apiLevelProvider = apiLevelProvider,
             scheduler = scheduler,
             clockMs = clockMs,
+            monotonicClockMs = monotonicClockMs,
         )
     }
 
@@ -581,37 +592,10 @@ internal class ReplayController(
     }
 
     private fun runSyncTeardown(handle: TeardownHandle) {
-        val closingSink = handle.closingSink
-        val handler = handle.handler
-        if (closingSink != null && handler != null) {
-            if (Looper.myLooper() == handler.looper) {
-                try {
-                    closingSink.close()
-                } catch (t: Throwable) {
-                    logger.debug("Replay sink close failed during teardown", t)
-                }
-            } else {
-                val closeLatch = CountDownLatch(1)
-                if (handler.post {
-                        try {
-                            closingSink.close()
-                        } catch (t: Throwable) {
-                            logger.debug("Replay sink close failed during teardown", t)
-                        } finally {
-                            closeLatch.countDown()
-                        }
-                    }
-                ) {
-                    try {
-                        closeLatch.await(FLUSH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-                    } catch (_: InterruptedException) {
-                        Thread.currentThread().interrupt()
-                    }
-                }
-            }
-        }
-        handle.thread?.quitSafely()
-        completeTeardown(handle)
+        // Always complete teardown from the worker close action's finally block so a slow close
+        // timeout only bounds the caller's wait and never starts a replacement encoder early.
+        scheduleAsyncTeardown(handle)
+        awaitTeardownCompletion(handle)
     }
 
     private fun completeTeardown(handle: TeardownHandle) {

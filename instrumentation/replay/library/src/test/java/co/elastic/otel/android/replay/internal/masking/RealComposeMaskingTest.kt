@@ -353,7 +353,7 @@ class RealComposeMaskingTest {
         val rawCopy = bitmap.copy(Bitmap.Config.ARGB_8888, false)
         val paintedBefore = countNonWhitePixels(bitmap)
 
-        val masks = ViewMaskCollector.collect(composeView, ReplayConfiguration())
+        val masks = ViewMaskCollector.collect(composeView, ReplayConfiguration.builder().build())
         val maskPaint = Paint().apply {
             color = Color.WHITE
             style = Paint.Style.FILL

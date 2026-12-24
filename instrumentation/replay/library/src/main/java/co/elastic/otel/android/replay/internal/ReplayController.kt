@@ -34,7 +34,6 @@ import co.elastic.otel.android.replay.internal.capture.FrameCapturer
 import co.elastic.otel.android.replay.internal.export.ReplayLogEmitter
 import co.elastic.otel.android.replay.internal.sink.Mp4VideoSink
 import co.elastic.otel.android.replay.internal.sink.ReplaySink
-import co.elastic.otel.android.replay.internal.window.TouchPoint
 import co.elastic.otel.android.replay.internal.window.WindowWatcher
 import io.opentelemetry.api.OpenTelemetry
 import java.io.Closeable
@@ -55,6 +54,7 @@ internal class ReplayController(
     private val segmentIdGenerator: () -> String = { UUID.randomUUID().toString() },
     private val sinkFactory: ((ReplayConfiguration, ReplayLogEmitter) -> ReplaySink)? = null,
     private val apiLevelProvider: () -> Int = { Build.VERSION.SDK_INT },
+    private val isMainThread: () -> Boolean = { Looper.myLooper() == Looper.getMainLooper() },
 ) : Closeable {
 
     private val logger = Elog.getLogger()
@@ -80,63 +80,78 @@ internal class ReplayController(
     private var frameCapturer: FrameCapturer? = null
     private var sessionSubscription: Closeable? = null
 
+    private var inFlightTeardown: TeardownHandle? = null
+    private var pendingStartAfterTeardown: Boolean = false
+    private var pendingObservedSessionId: String? = null
+
     fun updateConfiguration(newConfig: ReplayConfiguration) {
         if (closed.get()) {
             return
         }
-        val effectiveConfig = newConfig.withImmutableClassSets()
         // Query sessionObserver outside controller lock to prevent lock-order inversion with SessionManager.
-        val observedSessionId = if (effectiveConfig.enabled && isApiSupported()) {
+        val observedSessionId = if (newConfig.enabled && isApiSupported()) {
             sessionObserver?.getCurrentSessionId()
         } else {
             null
         }
 
         var startedNow = false
-        var pendingTeardown: TeardownHandle? = null
+        var newTeardown: TeardownHandle? = null
+        var existingTeardownToAwait: TeardownHandle? = null
         synchronized(lock) {
             if (closed.get()) {
                 return
             }
-            val wasEnabled = config.enabled
             val previousConfig = config
-            val sinkConfigChanged = config.maxChunkBytes != effectiveConfig.maxChunkBytes ||
-                config.videoBitRate != effectiveConfig.videoBitRate ||
-                config.segmentDurationMs != effectiveConfig.segmentDurationMs ||
-                config.frameRate != effectiveConfig.frameRate
-            config = effectiveConfig
+            val sinkConfigChanged = config.maxChunkBytes != newConfig.maxChunkBytes ||
+                config.videoBitRate != newConfig.videoBitRate ||
+                config.segmentDurationMs != newConfig.segmentDurationMs ||
+                config.frameRate != newConfig.frameRate
+            config = newConfig
 
-            if (!effectiveConfig.enabled) {
-                if (wasEnabled) {
-                    pendingTeardown = teardownLocked()
+            val currentInFlight = inFlightTeardown
+            if (currentInFlight != null) {
+                pendingStartAfterTeardown = newConfig.enabled && isApiSupported()
+                pendingObservedSessionId = observedSessionId
+                existingTeardownToAwait = currentInFlight
+            } else if (!newConfig.enabled) {
+                if (active) {
+                    newTeardown = teardownLocked(
+                        startAfterTeardown = false,
+                        observedSessionId = null,
+                    )
                 }
             } else if (!isApiSupported()) {
                 logger.debug(
                     "Session replay requires API 26+; staying inactive on API {}",
                     apiLevelProvider(),
                 )
-                if (wasEnabled) {
-                    pendingTeardown = teardownLocked()
+                if (active) {
+                    newTeardown = teardownLocked(
+                        startAfterTeardown = false,
+                        observedSessionId = null,
+                    )
                 }
             } else if (!active) {
-                startLocked(effectiveConfig, observedSessionId)
+                startLocked(newConfig, observedSessionId)
                 startedNow = true
             } else if (sinkConfigChanged) {
-                pendingTeardown = teardownLocked()
-                startLocked(effectiveConfig, observedSessionId)
-                startedNow = true
+                newTeardown = teardownLocked(
+                    startAfterTeardown = true,
+                    observedSessionId = observedSessionId,
+                )
             } else {
-                val maskingChanged = previousConfig.maskAllText != effectiveConfig.maskAllText ||
-                    previousConfig.maskAllImages != effectiveConfig.maskAllImages ||
-                    previousConfig.maskAllInputs != effectiveConfig.maskAllInputs ||
-                    previousConfig.effectiveMaskViewClasses != effectiveConfig.effectiveMaskViewClasses ||
-                    previousConfig.effectiveUnmaskViewClasses != effectiveConfig.effectiveUnmaskViewClasses
-                if (previousConfig != effectiveConfig || maskingChanged) {
+                val maskingChanged = previousConfig.maskAllText != newConfig.maskAllText ||
+                    previousConfig.maskAllImages != newConfig.maskAllImages ||
+                    previousConfig.maskAllInputs != newConfig.maskAllInputs ||
+                    previousConfig.maskViewClasses != newConfig.maskViewClasses ||
+                    previousConfig.unmaskViewClasses != newConfig.unmaskViewClasses
+                if (previousConfig != newConfig || maskingChanged) {
                     recordingGeneration++
                 }
-                frameCapturer?.updateConfiguration(effectiveConfig)
+                frameCapturer?.updateConfiguration(newConfig)
                 val sessionId = currentSessionId ?: observedSessionId
-                val shouldSampleNow = ReplaySampler.shouldSample(sessionId, effectiveConfig.sampleRate)
+                val shouldSampleNow = ReplaySampler.shouldSample(sessionId, newConfig.sampleRate)
                 if (shouldSampleNow != sessionSampled) {
                     beginSessionSegmentLocked(sessionId, force = true)
                 } else if (maskingChanged) {
@@ -146,13 +161,18 @@ internal class ReplayController(
             }
         }
 
-        awaitTeardown(pendingTeardown)
+        if (newTeardown != null) {
+            if (isMainThread()) {
+                scheduleAsyncTeardown(newTeardown)
+            } else {
+                runSyncTeardown(newTeardown)
+            }
+        } else if (existingTeardownToAwait != null && !isMainThread()) {
+            awaitTeardownCompletion(existingTeardownToAwait)
+        }
 
         if (startedNow && !closed.get()) {
-            val latestSessionId = sessionObserver?.getCurrentSessionId()
-            if (latestSessionId != null && latestSessionId != observedSessionId) {
-                onSessionRotated(latestSessionId)
-            }
+            reconcileSessionRotation(observedSessionId)
         }
     }
 
@@ -172,15 +192,17 @@ internal class ReplayController(
         }
     }
 
-    internal fun notifyMaskTagChanged() {
+    internal fun notifyMaskTagChanged(shouldFlush: Boolean = true) {
         synchronized(lock) {
             if (!active) {
                 return
             }
             recordingGeneration++
             frameCapturer?.resetDedupState()
-            val activeSink = sink
-            postToWorkerLocked { activeSink?.flush() }
+            if (shouldFlush) {
+                val activeSink = sink
+                postToWorkerLocked { activeSink?.flush() }
+            }
         }
     }
 
@@ -250,48 +272,32 @@ internal class ReplayController(
 
     internal fun getFrameCapturerForTest(): FrameCapturer? = synchronized(lock) { frameCapturer }
 
-    internal fun handleFrame(frame: CapturedFrame) {
-        val targetSink: ReplaySink?
-        val handler: Handler?
-        synchronized(lock) {
-            if (!active || !sessionSampled || manuallyPaused || !inForeground ||
-                (frame.captureGeneration != 0L && frame.captureGeneration != recordingGeneration)
-            ) {
-                frame.bitmap.recycle()
-                return
-            }
-            targetSink = sink
-            handler = workerHandler
-        }
-        if (targetSink == null || handler == null) {
-            frame.bitmap.recycle()
-            return
-        }
-        if (Looper.myLooper() == handler.looper) {
-            targetSink.onFrame(frame)
-        } else if (!handler.post { targetSink.onFrame(frame) }) {
-            frame.bitmap.recycle()
-        }
+    internal fun awaitPendingTeardownForTest(timeoutMs: Long = FLUSH_TIMEOUT_MS): Boolean {
+        val handle = synchronized(lock) { inFlightTeardown } ?: return true
+        return awaitTeardownCompletion(handle, timeoutMs)
     }
 
-    internal fun handleTouch(touch: TouchPoint) {
-        val targetSink: ReplaySink?
-        val handler: Handler?
-        val screen: String?
-        val scale: Float
+    internal fun handleFrame(frame: CapturedFrame) {
+        var runInlineSink: ReplaySink? = null
+        var shouldRecycle = false
         synchronized(lock) {
-            if (!active || !sessionSampled || manuallyPaused || !inForeground) {
-                return
+            val targetSink = sink
+            val handler = workerHandler
+            if (!active || !sessionSampled || manuallyPaused || !inForeground ||
+                (frame.captureGeneration != 0L && frame.captureGeneration != recordingGeneration) ||
+                targetSink == null || handler == null
+            ) {
+                shouldRecycle = true
+            } else if (Looper.myLooper() == handler.looper) {
+                runInlineSink = targetSink
+            } else if (!handler.post { targetSink.onFrame(frame) }) {
+                shouldRecycle = true
             }
-            targetSink = sink
-            handler = workerHandler
-            screen = screenNameTracker?.getScreenName()
-            scale = config.scale
         }
-        if (targetSink != null && handler != null) {
-            handler.post {
-                targetSink.onTouch(touch, screen, scale)
-            }
+        if (shouldRecycle) {
+            frame.bitmap.recycle()
+        } else {
+            runInlineSink?.onFrame(frame)
         }
     }
 
@@ -308,10 +314,25 @@ internal class ReplayController(
         if (!closed.compareAndSet(false, true)) {
             return
         }
-        val pendingTeardown = synchronized(lock) {
-            teardownLocked()
+        var newTeardown: TeardownHandle? = null
+        var existingTeardown: TeardownHandle? = null
+        synchronized(lock) {
+            pendingStartAfterTeardown = false
+            pendingObservedSessionId = null
+            if (active) {
+                newTeardown = teardownLocked(
+                    startAfterTeardown = false,
+                    observedSessionId = null,
+                )
+            } else {
+                existingTeardown = inFlightTeardown
+            }
         }
-        awaitTeardown(pendingTeardown)
+        if (newTeardown != null) {
+            runSyncTeardown(newTeardown)
+        } else if (existingTeardown != null) {
+            awaitTeardownCompletion(existingTeardown)
+        }
     }
 
     private fun startLocked(activeConfig: ReplayConfiguration, initialSessionId: String?) {
@@ -323,20 +344,17 @@ internal class ReplayController(
 
         val watcher = WindowWatcher(
             onDraw = { frameCapturer?.markDirty() },
-            onTouch = { touch -> handleTouch(touch) },
         )
         val tracker = ScreenNameTracker(
             application = application,
             onForegroundChanged = { foreground -> onForegroundChanged(foreground) },
-            onActivityWindowResumed = { decorView, window ->
-                watcher.watchRootView(decorView, window)
+            onActivityWindowResumed = { decorView, _ ->
+                watcher.watchRootView(decorView)
                 frameCapturer?.markDirty()
             },
-            onActivityWindowDestroyed = { decorView, window ->
+            onActivityWindowDestroyed = { decorView, _ ->
                 if (decorView != null) {
-                    watcher.unwatchRootView(decorView, window)
-                } else if (window != null) {
-                    watcher.unwatchWindow(window)
+                    watcher.unwatchRootView(decorView)
                 }
             },
         )
@@ -496,13 +514,17 @@ internal class ReplayController(
         workerHandler?.post(action)
     }
 
-    private data class TeardownHandle(
+    private class TeardownHandle(
         val closingSink: ReplaySink?,
         val handler: Handler?,
         val thread: HandlerThread?,
+        val completed: CountDownLatch = CountDownLatch(1),
     )
 
-    private fun teardownLocked(): TeardownHandle {
+    private fun teardownLocked(
+        startAfterTeardown: Boolean,
+        observedSessionId: String?,
+    ): TeardownHandle {
         active = false
         sessionSampled = false
         recordingGeneration++
@@ -530,33 +552,112 @@ internal class ReplayController(
         emitter = null
         workerHandler = null
         workerThread = null
+        inFlightTeardown = handle
+        pendingStartAfterTeardown = startAfterTeardown
+        pendingObservedSessionId = observedSessionId
         return handle
     }
 
-    private fun awaitTeardown(handle: TeardownHandle?) {
-        if (handle == null) {
-            return
+    private fun scheduleAsyncTeardown(handle: TeardownHandle) {
+        val closingSink = handle.closingSink
+        val handler = handle.handler
+        val action = Runnable {
+            try {
+                closingSink?.close()
+            } catch (t: Throwable) {
+                logger.debug("Replay sink close failed during teardown", t)
+            } finally {
+                handle.thread?.quitSafely()
+                completeTeardown(handle)
+            }
         }
+        if (handler == null || Looper.myLooper() == handler.looper) {
+            action.run()
+        } else if (!handler.post(action)) {
+            handle.thread?.quitSafely()
+            completeTeardown(handle)
+        }
+    }
+
+    private fun runSyncTeardown(handle: TeardownHandle) {
         val closingSink = handle.closingSink
         val handler = handle.handler
         if (closingSink != null && handler != null) {
-            val latch = CountDownLatch(1)
-            if (handler.post {
-                    try {
-                        closingSink.close()
-                    } finally {
-                        latch.countDown()
-                    }
-                }
-            ) {
+            if (Looper.myLooper() == handler.looper) {
                 try {
-                    latch.await(FLUSH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
+                    closingSink.close()
+                } catch (t: Throwable) {
+                    logger.debug("Replay sink close failed during teardown", t)
+                }
+            } else {
+                val closeLatch = CountDownLatch(1)
+                if (handler.post {
+                        try {
+                            closingSink.close()
+                        } catch (t: Throwable) {
+                            logger.debug("Replay sink close failed during teardown", t)
+                        } finally {
+                            closeLatch.countDown()
+                        }
+                    }
+                ) {
+                    try {
+                        closeLatch.await(FLUSH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                    }
                 }
             }
         }
         handle.thread?.quitSafely()
+        completeTeardown(handle)
+    }
+
+    private fun completeTeardown(handle: TeardownHandle) {
+        var startedNow = false
+        var initialSessionId: String? = null
+        try {
+            synchronized(lock) {
+                if (inFlightTeardown === handle) {
+                    inFlightTeardown = null
+                    val shouldStart = pendingStartAfterTeardown && !closed.get() && config.enabled && isApiSupported()
+                    initialSessionId = pendingObservedSessionId
+                    pendingStartAfterTeardown = false
+                    pendingObservedSessionId = null
+                    if (shouldStart && !active) {
+                        startLocked(config, initialSessionId)
+                        startedNow = true
+                    }
+                }
+            }
+        } finally {
+            handle.completed.countDown()
+        }
+        if (startedNow && !closed.get()) {
+            reconcileSessionRotation(initialSessionId)
+        }
+    }
+
+    private fun awaitTeardownCompletion(
+        handle: TeardownHandle,
+        timeoutMs: Long = FLUSH_TIMEOUT_MS,
+    ): Boolean {
+        if (handle.handler != null && Looper.myLooper() == handle.handler.looper) {
+            return handle.completed.count == 0L
+        }
+        return try {
+            handle.completed.await(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            false
+        }
+    }
+
+    private fun reconcileSessionRotation(observedSessionId: String?) {
+        val latestSessionId = sessionObserver?.getCurrentSessionId()
+        if (latestSessionId != null && latestSessionId != observedSessionId) {
+            onSessionRotated(latestSessionId)
+        }
     }
 
     companion object {

@@ -21,9 +21,6 @@
 -keepclassmembers class androidx.compose.runtime.collection.MutableVector {
     *** asMutableList(...);
 }
--keepclasseswithmembernames class * {
-    androidx.compose.ui.graphics.painter.Painter painter;
-}
 -keepnames class **PainterElement
 -keepnames class **TextStringSimpleElement
 -keepnames class **TextAnnotatedStringElement

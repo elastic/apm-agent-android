@@ -19,6 +19,7 @@
 package co.elastic.otel.android.replay
 
 import android.view.View
+import co.elastic.otel.android.instrumentation.replay.R
 import co.elastic.otel.android.replay.internal.ReplayController
 
 /**
@@ -44,11 +45,11 @@ object ElasticSessionReplay {
 
     @JvmStatic
     fun configure(configuration: ReplayConfiguration) {
-        val snapshot = configuration.withImmutableClassSets()
-        synchronized(stateLock) {
-            this.configuration = snapshot
-            controller?.updateConfiguration(snapshot)
+        val currentController = synchronized(stateLock) {
+            this.configuration = configuration
+            controller
         }
+        currentController?.updateConfiguration(configuration)
     }
 
     @JvmStatic
@@ -61,16 +62,12 @@ object ElasticSessionReplay {
 
     @JvmStatic
     fun maskView(view: View) {
-        view.tag = MASK_VIEW_TAG
-        view.postInvalidate()
-        controller?.notifyMaskTagChanged()
+        applyMaskTag(view = view, tag = MASK_VIEW_TAG, flushIfVisible = true)
     }
 
     @JvmStatic
     fun unmaskView(view: View) {
-        view.tag = UNMASK_VIEW_TAG
-        view.postInvalidate()
-        controller?.notifyMaskTagChanged()
+        applyMaskTag(view = view, tag = UNMASK_VIEW_TAG, flushIfVisible = false)
     }
 
     @JvmStatic
@@ -92,12 +89,12 @@ object ElasticSessionReplay {
     fun isRecording(): Boolean = controller?.isRecording() == true
 
     internal fun attachController(controller: ReplayController) {
-        synchronized(stateLock) {
+        val currentConfig = synchronized(stateLock) {
             this.controller = controller
-            val currentConfig = configuration
-            if (currentConfig.enabled) {
-                controller.updateConfiguration(currentConfig)
-            }
+            configuration
+        }
+        if (currentConfig.enabled) {
+            controller.updateConfiguration(currentConfig)
         }
     }
 
@@ -107,5 +104,15 @@ object ElasticSessionReplay {
                 this.controller = null
             }
         }
+    }
+
+    private fun applyMaskTag(view: View, tag: String, flushIfVisible: Boolean) {
+        if (view.getTag(R.id.elastic_replay_mask_tag) == tag) {
+            return
+        }
+        view.setTag(R.id.elastic_replay_mask_tag, tag)
+        view.postInvalidate()
+        val isAttachedAndVisible = view.isAttachedToWindow && view.visibility == View.VISIBLE
+        controller?.notifyMaskTagChanged(shouldFlush = flushIfVisible && isAttachedAndVisible)
     }
 }

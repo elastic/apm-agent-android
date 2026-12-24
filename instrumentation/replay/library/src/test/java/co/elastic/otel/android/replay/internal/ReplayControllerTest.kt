@@ -23,13 +23,13 @@ import android.graphics.Color
 import android.os.Handler
 import android.os.Looper
 import co.elastic.otel.android.instrumentation.internal.SessionObserver
+import co.elastic.otel.android.replay.ElasticSessionReplay
 import co.elastic.otel.android.replay.ReplayConfiguration
 import co.elastic.otel.android.replay.internal.capture.CapturedFrame
 import co.elastic.otel.android.replay.internal.capture.FrameCapturer
 import co.elastic.otel.android.replay.internal.export.ReplayLogEmitter
 import co.elastic.otel.android.replay.internal.sink.Mp4VideoSink
 import co.elastic.otel.android.replay.internal.sink.ReplaySink
-import co.elastic.otel.android.replay.internal.window.TouchPoint
 import io.opentelemetry.sdk.OpenTelemetrySdk
 import io.opentelemetry.sdk.logs.SdkLoggerProvider
 import io.opentelemetry.sdk.logs.export.SimpleLogRecordProcessor
@@ -98,8 +98,6 @@ class ReplayControllerTest {
             }
         }
 
-        override fun onTouch(touch: TouchPoint, screenName: String?, scale: Float) = Unit
-
         override fun flush() = Unit
 
         override fun close() = Unit
@@ -133,7 +131,7 @@ class ReplayControllerTest {
 
         // Enable with 50% sampleRate (session ...00000001 has u ~= 0.0 -> sampled).
         controller.updateConfiguration(
-            ReplayConfiguration(enabled = true, sampleRate = 0.5),
+            ReplayConfiguration.builder().setEnabled(true).setSampleRate(0.5).build(),
         )
         assertThat(controller.isRecording()).isTrue()
         assertThat(controller.getCurrentSegmentId()).isEqualTo("segment-1")
@@ -208,7 +206,7 @@ class ReplayControllerTest {
             sessionObserver = FakeSessionObserver("00000000-0000-0000-0000-000000000001"),
             apiLevelProvider = { 25 },
         )
-        api25Controller.updateConfiguration(ReplayConfiguration(enabled = true))
+        api25Controller.updateConfiguration(ReplayConfiguration.builder().setEnabled(true).build())
         assertThat(api25Controller.isRecording()).isFalse()
         api25Controller.close()
 
@@ -218,7 +216,7 @@ class ReplayControllerTest {
             sessionObserver = FakeSessionObserver("00000000-0000-0000-0000-000000000001"),
             apiLevelProvider = { 33 },
         )
-        activeController.updateConfiguration(ReplayConfiguration(enabled = true))
+        activeController.updateConfiguration(ReplayConfiguration.builder().setEnabled(true).build())
         assertThat(activeController.isRecording()).isTrue()
         activeController.pause()
         assertThat(activeController.isRecording()).isFalse()
@@ -260,7 +258,7 @@ class ReplayControllerTest {
             screenNameProvider = { "TestScreen" },
             onFrameCaptured = { delivered.add(it) },
         )
-        capturer.start(ReplayConfiguration(enabled = true))
+        capturer.start(ReplayConfiguration.builder().setEnabled(true).build())
 
         // On 128x128, sampled grid step is 8 (0, 8, 16, 24...). Pixel (19, 19) is strictly between grid points.
         val base = Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.WHITE) }
@@ -301,7 +299,7 @@ class ReplayControllerTest {
             sinkFactory = { _, emitter -> FakeReplaySink(emitter) },
             apiLevelProvider = { 33 },
         )
-        controller.updateConfiguration(ReplayConfiguration(enabled = true))
+        controller.updateConfiguration(ReplayConfiguration.builder().setEnabled(true).build())
         val genBeforePause = controller.getRecordingGeneration()
 
         controller.pause()
@@ -362,10 +360,10 @@ class ReplayControllerTest {
             screenNameProvider = { "TestScreen" },
             onFrameCaptured = { delivered.add(it) },
         )
-        capturer.start(ReplayConfiguration(enabled = true, maskAllText = false))
+        capturer.start(ReplayConfiguration.builder().setEnabled(true).setMaskAllText(false).build())
 
         // Privacy setting changes while an older capture (generation 1) is still in flight.
-        capturer.updateConfiguration(ReplayConfiguration(enabled = true, maskAllText = true))
+        capturer.updateConfiguration(ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).build())
 
         val staleFrame = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.CYAN) }
         assertThat(
@@ -403,11 +401,6 @@ class ReplayControllerTest {
             override fun onFrame(frame: CapturedFrame) {
                 frame.bitmap.recycle()
             }
-            override fun onTouch(
-                touch: co.elastic.otel.android.replay.internal.window.TouchPoint,
-                screenName: String?,
-                scale: Float,
-            ) = Unit
             override fun flush() {
                 flushes.add("flush")
             }
@@ -443,44 +436,50 @@ class ReplayControllerTest {
             sinkFactory = { _, _ -> fakeSink },
         )
 
-        controller.updateConfiguration(ReplayConfiguration(enabled = true, sampleRate = 0.5, maskAllText = false))
+        controller.updateConfiguration(
+            ReplayConfiguration.builder().setEnabled(true).setSampleRate(0.5).setMaskAllText(false).build(),
+        )
         controller.flush()
         val flushesBeforePrivacyChange = flushes.size
 
         // Tightening masking config without changing sink params must flush the sink at the privacy boundary.
-        controller.updateConfiguration(ReplayConfiguration(enabled = true, sampleRate = 0.5, maskAllText = true))
+        controller.updateConfiguration(
+            ReplayConfiguration.builder().setEnabled(true).setSampleRate(0.5).setMaskAllText(true).build(),
+        )
         controller.flush()
         assertThat(flushes.size).isGreaterThan(flushesBeforePrivacyChange + 1)
 
         // Updating maskViewClasses or unmaskViewClasses must also flush the sink at the privacy boundary.
         val flushesBeforeMaskClasses = flushes.size
         controller.updateConfiguration(
-            ReplayConfiguration(
-                enabled = true,
-                sampleRate = 0.5,
-                maskAllText = true,
-                maskViewClasses = setOf(android.view.View::class.java),
-            ),
+            ReplayConfiguration.builder()
+                .setEnabled(true)
+                .setSampleRate(0.5)
+                .setMaskAllText(true)
+                .setMaskViewClasses(setOf(android.view.View::class.java))
+                .build(),
         )
         controller.flush()
         assertThat(flushes.size).isGreaterThan(flushesBeforeMaskClasses + 1)
 
         val flushesBeforeUnmaskClasses = flushes.size
         controller.updateConfiguration(
-            ReplayConfiguration(
-                enabled = true,
-                sampleRate = 0.5,
-                maskAllText = true,
-                maskViewClasses = setOf(android.view.View::class.java),
-                unmaskViewClasses = setOf(android.widget.TextView::class.java),
-            ),
+            ReplayConfiguration.builder()
+                .setEnabled(true)
+                .setSampleRate(0.5)
+                .setMaskAllText(true)
+                .setMaskViewClasses(setOf(android.view.View::class.java))
+                .setUnmaskViewClasses(setOf(android.widget.TextView::class.java))
+                .build(),
         )
         controller.flush()
         assertThat(flushes.size).isGreaterThan(flushesBeforeUnmaskClasses + 1)
 
         // Simulate rotation from sampled A -> unsampled B right after observedSessionId snapshot.
         rotateOnRead = true
-        controller.updateConfiguration(ReplayConfiguration(enabled = true, sampleRate = 0.5, maskAllImages = false))
+        controller.updateConfiguration(
+            ReplayConfiguration.builder().setEnabled(true).setSampleRate(0.5).setMaskAllImages(false).build(),
+        )
         controller.flush()
         assertThat(controller.isRecording()).isFalse()
         assertThat(startedSessions).containsExactly(sampledSession)
@@ -491,7 +490,6 @@ class ReplayControllerTest {
     fun `WindowWatcher marshals background-thread start and close onto the main thread`() {
         val watcher = co.elastic.otel.android.replay.internal.window.WindowWatcher(
             onDraw = {},
-            onTouch = {},
         )
         val bgError = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
         val worker = Thread {
@@ -525,8 +523,9 @@ class ReplayControllerTest {
             apiLevelProvider = { 33 },
         )
 
-        controller.updateConfiguration(ReplayConfiguration(enabled = true, frameRate = 1))
-        controller.updateConfiguration(ReplayConfiguration(enabled = true, frameRate = 2))
+        controller.updateConfiguration(ReplayConfiguration.builder().setEnabled(true).setFrameRate(1).build())
+        controller.updateConfiguration(ReplayConfiguration.builder().setEnabled(true).setFrameRate(2).build())
+        assertThat(controller.awaitPendingTeardownForTest()).isTrue()
         assertThat(createdFrameRates).containsExactly(1, 2)
         controller.close()
     }
@@ -544,7 +543,7 @@ class ReplayControllerTest {
             apiLevelProvider = { 33 },
         )
 
-        controller.updateConfiguration(ReplayConfiguration(enabled = true))
+        controller.updateConfiguration(ReplayConfiguration.builder().setEnabled(true).build())
         val capturer = controller.getFrameCapturerForTest()!!
         val initialFrame = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.MAGENTA) }
         assertThat(capturer.deliverIfChanged(initialFrame, 100L, 64, 64, "StaticScreen")).isTrue()
@@ -571,7 +570,7 @@ class ReplayControllerTest {
             screenNameProvider = { "TestScreen" },
             onFrameCaptured = { it.bitmap.recycle() },
         )
-        capturer.start(ReplayConfiguration(enabled = true))
+        capturer.start(ReplayConfiguration.builder().setEnabled(true).build())
         val gen = capturer.getCaptureGeneration()
 
         // Simulate a tick consuming dirty before a transient PixelCopy failure.
@@ -600,7 +599,7 @@ class ReplayControllerTest {
             screenNameProvider = { "TestScreen" },
             onFrameCaptured = { it.bitmap.recycle() },
         )
-        capturer.start(ReplayConfiguration(enabled = true))
+        capturer.start(ReplayConfiguration.builder().setEnabled(true).build())
 
         val pendingField = FrameCapturer::class.java.getDeclaredField("pendingFrameCallback").apply { isAccessible = true }
         val inFlightField = FrameCapturer::class.java.getDeclaredField("inFlightCaptureId").apply { isAccessible = true }
@@ -634,42 +633,35 @@ class ReplayControllerTest {
     }
 
     @Test
-    fun `WindowWatcher unwatches fallback root view and restores window callback on view detach`() {
+    fun `WindowWatcher unwatches fallback root view on explicit unwatch and view detach`() {
         val watcher = co.elastic.otel.android.replay.internal.window.WindowWatcher(
             onDraw = {},
-            onTouch = {},
         )
+        watcher.start()
         val activityController = org.robolectric.Robolectric.buildActivity(ScreenNameTrackerTest.SampleActivity::class.java)
             .create()
             .start()
             .resume()
         val activity = activityController.get()
-        val window = activity.window
-        val originalCallback = window.callback
-        val rootView = window.decorView
+        val rootView = activity.window.decorView
 
-        watcher.watchRootView(rootView, window)
+        watcher.watchRootView(rootView)
         org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
 
         assertThat(watcher.trackedDrawListenerCount()).isEqualTo(1)
         assertThat(watcher.trackedDetachListenerCount()).isEqualTo(1)
-        assertThat(watcher.trackedWrappedWindowCount()).isEqualTo(1)
-        assertThat(window.callback).isNotSameAs(originalCallback)
 
-        // Explicit unwatchRootView removes draw/detach listeners and restores the original window callback.
-        watcher.unwatchRootView(rootView, window)
+        // Explicit unwatchRootView removes draw and detach listeners.
+        watcher.unwatchRootView(rootView)
         org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
 
         assertThat(watcher.trackedDrawListenerCount()).isEqualTo(0)
         assertThat(watcher.trackedDetachListenerCount()).isEqualTo(0)
-        assertThat(watcher.trackedWrappedWindowCount()).isEqualTo(0)
-        assertThat(window.callback).isSameAs(originalCallback)
 
         // Re-watching and detaching the root view also cleans up automatically.
-        watcher.watchRootView(rootView, window)
+        watcher.watchRootView(rootView)
         org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
         assertThat(watcher.trackedDrawListenerCount()).isEqualTo(1)
-        assertThat(window.callback).isNotSameAs(originalCallback)
 
         val detachListenersField = co.elastic.otel.android.replay.internal.window.WindowWatcher::class.java
             .getDeclaredField("detachListeners")
@@ -681,8 +673,6 @@ class ReplayControllerTest {
 
         assertThat(watcher.trackedDrawListenerCount()).isEqualTo(0)
         assertThat(watcher.trackedDetachListenerCount()).isEqualTo(0)
-        assertThat(watcher.trackedWrappedWindowCount()).isEqualTo(0)
-        assertThat(window.callback).isSameAs(originalCallback)
 
         activityController.pause().stop().destroy()
         watcher.close()
@@ -707,7 +697,9 @@ class ReplayControllerTest {
             apiLevelProvider = { 33 },
         )
 
-        controller.updateConfiguration(ReplayConfiguration(enabled = true, sampleRate = 1.0))
+        controller.updateConfiguration(
+            ReplayConfiguration.builder().setEnabled(true).setSampleRate(1.0).build(),
+        )
         assertThat(controller.isRecording()).isTrue()
 
         val genBeforeResume = controller.getRecordingGeneration()
@@ -732,6 +724,193 @@ class ReplayControllerTest {
         }
         assertThat(videoEvents).hasSize(1)
 
+        controller.close()
+    }
+
+    @Test
+    fun `sinkConfigChanged finishes closing old sink before creating new sink and does not block main thread`() {
+        val otel = OpenTelemetrySdk.builder()
+            .setLoggerProvider(SdkLoggerProvider.builder().build())
+            .build()
+        val lifecycleEvents = CopyOnWriteArrayList<String>()
+        val closeEntered = java.util.concurrent.CountDownLatch(1)
+        val allowCloseFinish = java.util.concurrent.CountDownLatch(1)
+        val sinkNumber = AtomicInteger(0)
+
+        val controller = ReplayController(
+            application = RuntimeEnvironment.getApplication(),
+            openTelemetry = otel,
+            sessionObserver = FakeSessionObserver("00000000-0000-0000-0000-000000000001"),
+            sinkFactory = { _, _ ->
+                val id = sinkNumber.incrementAndGet()
+                lifecycleEvents.add("create-$id")
+                object : ReplaySink {
+                    override val format: String = ReplayLogEmitter.FORMAT_MP4_H264
+                    override fun startSegment(sessionId: String?, segmentId: String) = Unit
+                    override fun onFrame(frame: CapturedFrame) {
+                        frame.bitmap.recycle()
+                    }
+                    override fun flush() = Unit
+                    override fun close() {
+                        lifecycleEvents.add("close-start-$id")
+                        if (id == 1) {
+                            closeEntered.countDown()
+                            allowCloseFinish.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                        }
+                        lifecycleEvents.add("close-end-$id")
+                    }
+                }
+            },
+            apiLevelProvider = { 33 },
+            isMainThread = { true },
+        )
+
+        controller.updateConfiguration(ReplayConfiguration.builder().setEnabled(true).setFrameRate(1).build())
+        // Reconfiguring sink parameters on the main thread must return immediately while sink-1 is still closing.
+        controller.updateConfiguration(ReplayConfiguration.builder().setEnabled(true).setFrameRate(2).build())
+
+        assertThat(closeEntered.await(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue()
+        // New sink must NOT be created while the old sink is still tearing down.
+        assertThat(lifecycleEvents).containsExactly("create-1", "close-start-1")
+
+        allowCloseFinish.countDown()
+        assertThat(controller.awaitPendingTeardownForTest(5_000L)).isTrue()
+        assertThat(lifecycleEvents).containsExactly("create-1", "close-start-1", "close-end-1", "create-2")
+        assertThat(controller.isRecording()).isTrue()
+
+        controller.close()
+    }
+
+    @Test
+    fun `maskView and unmaskView preserve untyped view tag, skip no-ops, and avoid flushing on detached or unmask calls`() {
+        val otel = OpenTelemetrySdk.builder()
+            .setLoggerProvider(SdkLoggerProvider.builder().build())
+            .build()
+        val flushCount = AtomicInteger(0)
+        val controller = ReplayController(
+            application = RuntimeEnvironment.getApplication(),
+            openTelemetry = otel,
+            sessionObserver = FakeSessionObserver("00000000-0000-0000-0000-000000000001"),
+            sinkFactory = { _, _ ->
+                object : ReplaySink {
+                    override val format: String = ReplayLogEmitter.FORMAT_MP4_H264
+                    override fun startSegment(sessionId: String?, segmentId: String) = Unit
+                    override fun onFrame(frame: CapturedFrame) {
+                        frame.bitmap.recycle()
+                    }
+                    override fun flush() {
+                        flushCount.incrementAndGet()
+                    }
+                    override fun close() = Unit
+                }
+            },
+            apiLevelProvider = { 33 },
+        )
+
+        ElasticSessionReplay.attachController(controller)
+        try {
+            ElasticSessionReplay.configure(ReplayConfiguration.builder().setEnabled(true).build())
+            controller.flush()
+            val flushesAfterStart = flushCount.get()
+
+            // Detached view (e.g. RecyclerView.onBindViewHolder before attach) does not flush the sink
+            // and preserves the host app's untyped View.tag.
+            val detachedView = android.widget.TextView(RuntimeEnvironment.getApplication()).apply {
+                tag = "host-view-holder-tag"
+            }
+            val genBeforeDetached = controller.getRecordingGeneration()
+            ElasticSessionReplay.maskView(detachedView)
+            controller.flush()
+            assertThat(detachedView.tag).isEqualTo("host-view-holder-tag")
+            assertThat(controller.getRecordingGeneration()).isGreaterThan(genBeforeDetached)
+            // Only the explicit controller.flush() ran — no extra flush from detached maskView.
+            assertThat(flushCount.get()).isEqualTo(flushesAfterStart + 1)
+
+            // Repeated maskView on the same view is a pure no-op (no generation bump, no flush).
+            val genAfterFirstMask = controller.getRecordingGeneration()
+            val flushesBeforeNoOp = flushCount.get()
+            ElasticSessionReplay.maskView(detachedView)
+            assertThat(controller.getRecordingGeneration()).isEqualTo(genAfterFirstMask)
+            assertThat(flushCount.get()).isEqualTo(flushesBeforeNoOp)
+
+            // Attached visible view transitioning to masked flushes the sink at the privacy boundary.
+            val activityController = org.robolectric.Robolectric.buildActivity(ScreenNameTrackerTest.SampleActivity::class.java)
+                .setup()
+            val attachedView = android.widget.TextView(activityController.get()).apply {
+                tag = "attached-holder"
+            }
+            activityController.get().setContentView(attachedView)
+            assertThat(attachedView.isAttachedToWindow).isTrue()
+            val flushesBeforeVisibleMask = flushCount.get()
+            ElasticSessionReplay.maskView(attachedView)
+            controller.flush()
+            assertThat(attachedView.tag).isEqualTo("attached-holder")
+            // 1 flush from maskView + 1 explicit controller.flush().
+            assertThat(flushCount.get()).isEqualTo(flushesBeforeVisibleMask + 2)
+
+            // unmaskView updates the tag and invalidates dedup without flushing MediaCodec.
+            val flushesBeforeUnmask = flushCount.get()
+            val genBeforeUnmask = controller.getRecordingGeneration()
+            ElasticSessionReplay.unmaskView(attachedView)
+            controller.flush()
+            assertThat(attachedView.tag).isEqualTo("attached-holder")
+            assertThat(controller.getRecordingGeneration()).isGreaterThan(genBeforeUnmask)
+            assertThat(flushCount.get()).isEqualTo(flushesBeforeUnmask + 1)
+
+            activityController.pause().stop().destroy()
+        } finally {
+            ElasticSessionReplay.configure(ReplayConfiguration.disabled())
+            ElasticSessionReplay.detachController(controller)
+            controller.close()
+        }
+    }
+
+    @Test
+    fun `handleFrame enqueues frames strictly before subsequent pause flush`() {
+        val otel = OpenTelemetrySdk.builder()
+            .setLoggerProvider(SdkLoggerProvider.builder().build())
+            .build()
+        val orderedEvents = CopyOnWriteArrayList<String>()
+        val controller = ReplayController(
+            application = RuntimeEnvironment.getApplication(),
+            openTelemetry = otel,
+            sessionObserver = FakeSessionObserver("00000000-0000-0000-0000-000000000001"),
+            sinkFactory = { _, _ ->
+                object : ReplaySink {
+                    override val format: String = ReplayLogEmitter.FORMAT_MP4_H264
+                    override fun startSegment(sessionId: String?, segmentId: String) = Unit
+                    override fun onFrame(frame: CapturedFrame) {
+                        orderedEvents.add("frame-${frame.timestampMs}")
+                        frame.bitmap.recycle()
+                    }
+                    override fun flush() {
+                        orderedEvents.add("flush")
+                    }
+                    override fun close() = Unit
+                }
+            },
+            apiLevelProvider = { 33 },
+        )
+
+        controller.updateConfiguration(ReplayConfiguration.builder().setEnabled(true).build())
+        val gen = controller.getRecordingGeneration()
+        controller.handleFrame(
+            CapturedFrame(
+                bitmap = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888),
+                timestampMs = 42L,
+                sourceWidth = 32,
+                sourceHeight = 32,
+                screenName = "Main",
+                captureGeneration = gen,
+            ),
+        )
+        controller.pause()
+        controller.flush()
+
+        val frameIndex = orderedEvents.indexOf("frame-42")
+        val pauseFlushIndex = orderedEvents.lastIndexOf("flush")
+        assertThat(frameIndex).isGreaterThanOrEqualTo(0)
+        assertThat(pauseFlushIndex).isGreaterThan(frameIndex)
         controller.close()
     }
 }

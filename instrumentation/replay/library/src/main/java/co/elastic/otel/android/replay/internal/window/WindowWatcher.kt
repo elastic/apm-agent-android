@@ -22,7 +22,6 @@ import android.annotation.SuppressLint
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.view.MotionEvent
 import android.view.View
 import android.view.ViewTreeObserver
 import android.view.Window
@@ -37,27 +36,14 @@ import java.util.concurrent.atomic.AtomicBoolean
  * This class is internal and is hence not for public use. Its APIs are unstable and can change at
  * any time.
  */
-internal data class TouchPoint(
-    val x: Float,
-    val y: Float,
-    val action: Int,
-    val timestampMs: Long,
-)
-
-/**
- * This class is internal and is hence not for public use. Its APIs are unstable and can change at
- * any time.
- */
 internal class WindowWatcher(
     private val onDraw: (View) -> Unit,
-    private val onTouch: (TouchPoint) -> Unit,
     private val mainHandler: Handler = Handler(Looper.getMainLooper()),
 ) : Closeable {
 
     private val logger = Elog.getLogger()
     private val drawListeners = WeakHashMap<View, ViewTreeObserver.OnDrawListener>()
     private val detachListeners = WeakHashMap<View, View.OnAttachStateChangeListener>()
-    private val wrappedWindows = WeakHashMap<Window, WeakReference<TouchInterceptCallback>>()
     @Volatile
     private var spyList: RootViewsSpyList? = null
     private val started = AtomicBoolean(false)
@@ -73,40 +59,23 @@ internal class WindowWatcher(
         }
     }
 
-    fun watchRootView(rootView: View, explicitWindow: Window? = null) {
+    fun watchRootView(rootView: View) {
         runOnMainThread {
-            val window = explicitWindow ?: extractWindow(rootView)
-            attachDrawListener(rootView, window)
-            if (window != null) {
-                wrapWindowCallback(window)
+            if (started.get()) {
+                attachDrawListener(rootView)
             }
         }
     }
 
-    fun unwatchRootView(rootView: View, explicitWindow: Window? = null) {
+    fun unwatchRootView(rootView: View) {
         runOnMainThread {
             detachDrawListener(rootView)
-            val extractedWindow = extractWindow(rootView)
-            if (explicitWindow != null) {
-                unwrapWindowCallback(explicitWindow)
-            }
-            if (extractedWindow != null && extractedWindow !== explicitWindow) {
-                unwrapWindowCallback(extractedWindow)
-            }
-        }
-    }
-
-    fun unwatchWindow(window: Window) {
-        runOnMainThread {
-            unwrapWindowCallback(window)
         }
     }
 
     internal fun trackedDrawListenerCount(): Int = synchronized(drawListeners) { drawListeners.size }
 
     internal fun trackedDetachListenerCount(): Int = synchronized(detachListeners) { detachListeners.size }
-
-    internal fun trackedWrappedWindowCount(): Int = synchronized(wrappedWindows) { wrappedWindows.size }
 
     fun getActiveRootViews(): List<View> {
         val current = spyList
@@ -144,12 +113,6 @@ internal class WindowWatcher(
                     view.removeOnAttachStateChangeListener(listener)
                 }
                 detachListeners.clear()
-            }
-            synchronized(wrappedWindows) {
-                for (window in wrappedWindows.keys.toList()) {
-                    unwrapWindowCallback(window)
-                }
-                wrappedWindows.clear()
             }
         }
     }
@@ -230,7 +193,7 @@ internal class WindowWatcher(
         }
     }
 
-    private fun attachDrawListener(rootView: View, explicitWindow: Window?) {
+    private fun attachDrawListener(rootView: View) {
         synchronized(drawListeners) {
             if (!drawListeners.containsKey(rootView)) {
                 val observer = rootView.viewTreeObserver
@@ -249,12 +212,11 @@ internal class WindowWatcher(
         }
         synchronized(detachListeners) {
             if (!detachListeners.containsKey(rootView)) {
-                val windowRef = explicitWindow?.let { WeakReference(it) }
                 val detachListener = object : View.OnAttachStateChangeListener {
                     override fun onViewAttachedToWindow(v: View) = Unit
 
                     override fun onViewDetachedFromWindow(v: View) {
-                        unwatchRootView(v, windowRef?.get())
+                        unwatchRootView(v)
                     }
                 }
                 rootView.addOnAttachStateChangeListener(detachListener)
@@ -278,53 +240,6 @@ internal class WindowWatcher(
         }
         if (detachListener != null) {
             rootView.removeOnAttachStateChangeListener(detachListener)
-        }
-    }
-
-    private fun wrapWindowCallback(window: Window) {
-        synchronized(wrappedWindows) {
-            if (wrappedWindows[window]?.get() != null) {
-                return
-            }
-            val existing = window.callback ?: return
-            if (existing is TouchInterceptCallback) {
-                wrappedWindows[window] = WeakReference(existing)
-                return
-            }
-            val wrapper = TouchInterceptCallback(existing, onTouch)
-            window.callback = wrapper
-            wrappedWindows[window] = WeakReference(wrapper)
-        }
-    }
-
-    private fun unwrapWindowCallback(window: Window) {
-        val wrapper = synchronized(wrappedWindows) {
-            wrappedWindows.remove(window)?.get()
-        } ?: (window.callback as? TouchInterceptCallback) ?: return
-        if (window.callback === wrapper) {
-            window.callback = wrapper.delegate
-        }
-    }
-
-    private class TouchInterceptCallback(
-        delegate: Window.Callback,
-        private val onTouch: (TouchPoint) -> Unit,
-    ) : FixedWindowCallback(delegate) {
-        override fun dispatchTouchEvent(event: MotionEvent?): Boolean {
-            if (event != null) {
-                val action = event.actionMasked
-                if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP) {
-                    onTouch(
-                        TouchPoint(
-                            x = event.rawX,
-                            y = event.rawY,
-                            action = action,
-                            timestampMs = System.currentTimeMillis(),
-                        ),
-                    )
-                }
-            }
-            return super.dispatchTouchEvent(event)
         }
     }
 

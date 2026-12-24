@@ -26,7 +26,6 @@ import co.elastic.otel.android.common.internal.logging.Elog
 import co.elastic.otel.android.replay.ReplayConfiguration
 import co.elastic.otel.android.replay.internal.capture.CapturedFrame
 import co.elastic.otel.android.replay.internal.export.ReplayLogEmitter
-import co.elastic.otel.android.replay.internal.window.TouchPoint
 import java.io.File
 import java.util.UUID
 
@@ -138,10 +137,6 @@ internal class Mp4VideoSink(
         } finally {
             frame.bitmap.recycle()
         }
-    }
-
-    override fun onTouch(touch: TouchPoint, screenName: String?, scale: Float) {
-        // B2 emits video segments; touch overlays can be added as companion events later.
     }
 
     override fun flush() {

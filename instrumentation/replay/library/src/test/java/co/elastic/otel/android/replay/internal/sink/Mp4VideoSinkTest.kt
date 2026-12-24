@@ -125,10 +125,10 @@ class Mp4VideoSinkTest {
         val sink = Mp4VideoSink(
             cacheDir = cacheDir,
             emitter = emitter,
-            config = ReplayConfiguration(
-                enabled = true,
-                segmentDurationMs = 5_000L,
-            ),
+            config = ReplayConfiguration.builder()
+                .setEnabled(true)
+                .setSegmentDurationMs(5_000L)
+                .build(),
             encoderFactory = { file, w, h, _, _ ->
                 createdFiles.add(file)
                 FakeVideoSegmentEncoder(file, w, h)
@@ -197,7 +197,7 @@ class Mp4VideoSinkTest {
         val sink = Mp4VideoSink(
             cacheDir = RuntimeEnvironment.getApplication().cacheDir,
             emitter = emitter,
-            config = ReplayConfiguration(enabled = true),
+            config = ReplayConfiguration.builder().setEnabled(true).build(),
             encoderFactory = { file, w, h, _, _ ->
                 factoryCalled = true
                 FakeVideoSegmentEncoder(file, w, h)
@@ -223,7 +223,7 @@ class Mp4VideoSinkTest {
 
     @Test
     fun `applies bounded QP tuning on API 31+ and defaults to 15s segments`() {
-        assertThat(ReplayConfiguration().segmentDurationMs).isEqualTo(15_000L)
+        assertThat(ReplayConfiguration.builder().build().segmentDurationMs).isEqualTo(15_000L)
 
         val api26Format = MediaFormat.createVideoFormat(CleanRoomH264Encoder.MIME_TYPE_AVC, 540, 1200)
         CleanRoomH264Encoder.applyQualityTuning(api26Format, apiLevel = 26, vbrSupported = true)
@@ -275,10 +275,10 @@ class Mp4VideoSinkTest {
         val sink = Mp4VideoSink(
             cacheDir = cacheDir,
             emitter = emitter,
-            config = ReplayConfiguration(
-                enabled = true,
-                segmentDurationMs = 5_000L,
-            ),
+            config = ReplayConfiguration.builder()
+                .setEnabled(true)
+                .setSegmentDurationMs(5_000L)
+                .build(),
             encoderFactory = { file, w, h, _, _ ->
                 FakeVideoSegmentEncoder(file, w, h).also { encoders.add(it) }
             },
@@ -369,10 +369,10 @@ class Mp4VideoSinkTest {
         val sink = Mp4VideoSink(
             cacheDir = cacheDir,
             emitter = emitter,
-            config = ReplayConfiguration(
-                enabled = true,
-                segmentDurationMs = 15_000L,
-            ),
+            config = ReplayConfiguration.builder()
+                .setEnabled(true)
+                .setSegmentDurationMs(15_000L)
+                .build(),
             encoderFactory = { file, w, h, _, _ ->
                 FakeVideoSegmentEncoder(file, w, h).also { encoders.add(it) }
             },
@@ -429,11 +429,11 @@ class Mp4VideoSinkTest {
         val sink = Mp4VideoSink(
             cacheDir = cacheDir,
             emitter = emitter,
-            config = ReplayConfiguration(
-                enabled = true,
-                frameRate = 1,
-                segmentDurationMs = 15_000L,
-            ),
+            config = ReplayConfiguration.builder()
+                .setEnabled(true)
+                .setFrameRate(1)
+                .setSegmentDurationMs(15_000L)
+                .build(),
             encoderFactory = { file, w, h, _, _ ->
                 FakeVideoSegmentEncoder(file, w, h).also { encoders.add(it) }
             },
@@ -575,7 +575,7 @@ class Mp4VideoSinkTest {
         val sink = Mp4VideoSink(
             cacheDir = File(RuntimeEnvironment.getApplication().cacheDir, "mp4-resize-extend-test"),
             emitter = emitter,
-            config = ReplayConfiguration(enabled = true, segmentDurationMs = 15_000L),
+            config = ReplayConfiguration.builder().setEnabled(true).setSegmentDurationMs(15_000L).build(),
             encoderFactory = { file, w, h, _, _ ->
                 FakeVideoSegmentEncoder(file, w, h).also { encoders.add(it) }
             },
@@ -649,7 +649,7 @@ class Mp4VideoSinkTest {
         val sink = Mp4VideoSink(
             cacheDir = File(RuntimeEnvironment.getApplication().cacheDir, "mp4-frame-reseed-test"),
             emitter = emitter,
-            config = ReplayConfiguration(enabled = true, segmentDurationMs = 5_000L),
+            config = ReplayConfiguration.builder().setEnabled(true).setSegmentDurationMs(5_000L).build(),
             encoderFactory = { file, w, h, _, _ ->
                 FakeVideoSegmentEncoder(file, w, h).also { encoders.add(it) }
             },
@@ -733,7 +733,7 @@ class Mp4VideoSinkTest {
         val sink = Mp4VideoSink(
             cacheDir = File(RuntimeEnvironment.getApplication().cacheDir, "mp4-codec-test"),
             emitter = emitter,
-            config = ReplayConfiguration(enabled = true, segmentDurationMs = 5_000L),
+            config = ReplayConfiguration.builder().setEnabled(true).setSegmentDurationMs(5_000L).build(),
             encoderFactory = { file, w, h, _, _ ->
                 FakeVideoSegmentEncoder(file, w, h, codecString = "avc1.640020")
             },
@@ -755,5 +755,65 @@ class Mp4VideoSinkTest {
         val payload = JSONObject(exporter.finishedLogRecordItems.first().bodyValue!!.asString())
             .getJSONObject("data").getJSONObject("payload")
         assertThat(payload.getString("codecs")).isEqualTo("avc1.640020")
+    }
+
+    @Test
+    fun `finalizeMuxerOutput stops muxer before validating output file and propagates stop failures`() {
+        val events = mutableListOf<String>()
+        var fileWritten = false
+        val succeeded = CleanRoomH264Encoder.finalizeMuxerOutput(
+            reachedEos = true,
+            muxerStarted = true,
+            stopMuxer = {
+                events.add("stopMuxer")
+                fileWritten = true
+            },
+            isOutputFileValid = {
+                events.add("checkFile")
+                fileWritten
+            },
+        )
+        assertThat(succeeded).isTrue()
+        assertThat(events).containsExactly("stopMuxer", "checkFile")
+
+        // When MediaMuxer.stop() fails (e.g. corrupt/empty moov), exception propagates so finish()
+        // returns false instead of uploading a truncated MP4.
+        var fileCheckedAfterFailure = false
+        var threw = false
+        try {
+            CleanRoomH264Encoder.finalizeMuxerOutput(
+                reachedEos = true,
+                muxerStarted = true,
+                stopMuxer = { throw IllegalStateException("muxer stop failed") },
+                isOutputFileValid = {
+                    fileCheckedAfterFailure = true
+                    true
+                },
+            )
+        } catch (e: IllegalStateException) {
+            threw = e.message == "muxer stop failed"
+        }
+        assertThat(threw).isTrue()
+        assertThat(fileCheckedAfterFailure).isFalse()
+
+        // Returns false without stopping muxer when EOS was not reached or muxer never started.
+        var stopCalled = false
+        assertThat(
+            CleanRoomH264Encoder.finalizeMuxerOutput(
+                reachedEos = false,
+                muxerStarted = true,
+                stopMuxer = { stopCalled = true },
+                isOutputFileValid = { true },
+            ),
+        ).isFalse()
+        assertThat(
+            CleanRoomH264Encoder.finalizeMuxerOutput(
+                reachedEos = true,
+                muxerStarted = false,
+                stopMuxer = { stopCalled = true },
+                isOutputFileValid = { true },
+            ),
+        ).isFalse()
+        assertThat(stopCalled).isFalse()
     }
 }

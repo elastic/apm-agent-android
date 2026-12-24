@@ -9,6 +9,6 @@ elasticBuildConfig {
 elasticInstrumentationPlugins {
     create {
         implementationClass = "co.elastic.otel.android.replay.ReplayInstrumentationPlugin"
-        displayName = "Elastic OTel Android instrumentation for mobile session replay (POC)"
+        displayName = "Elastic OTel Android instrumentation for mobile session replay"
     }
 }

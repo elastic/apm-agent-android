@@ -90,6 +90,7 @@ internal class CleanRoomH264Encoder(
     private val useSoftwareCanvas: Boolean = shouldUseSoftwareCanvas()
     private var muxerTrackIndex: Int = -1
     private var muxerStarted: Boolean = false
+    private var muxerStopped: Boolean = false
     private var closed: Boolean = false
 
     init {
@@ -158,7 +159,15 @@ internal class CleanRoomH264Encoder(
             }
             codec.signalEndOfInputStream()
             val reachedEos = drainOutput(endOfStream = true)
-            reachedEos && muxerStarted && outputFile.exists() && outputFile.length() > 0L
+            finalizeMuxerOutput(
+                reachedEos = reachedEos,
+                muxerStarted = muxerStarted,
+                stopMuxer = {
+                    muxerStopped = true
+                    muxer.stop()
+                },
+                isOutputFileValid = { outputFile.exists() && outputFile.length() > 0L },
+            )
         } catch (t: Throwable) {
             logger.debug("H.264 segment finish failed", t)
             false
@@ -188,11 +197,12 @@ internal class CleanRoomH264Encoder(
             // Best-effort cleanup.
         }
         try {
-            if (muxerStarted) {
+            if (muxerStarted && !muxerStopped) {
                 muxer.stop()
+                muxerStopped = true
             }
         } catch (_: Throwable) {
-            // Muxer may fail if no frames were muxed.
+            // Muxer may fail if no frames were muxed or stop already failed.
         }
         try {
             muxer.release()
@@ -347,6 +357,19 @@ internal class CleanRoomH264Encoder(
                 constraints.toInt() and 0xFF,
                 level.toInt() and 0xFF,
             )
+        }
+
+        internal fun finalizeMuxerOutput(
+            reachedEos: Boolean,
+            muxerStarted: Boolean,
+            stopMuxer: () -> Unit,
+            isOutputFileValid: () -> Boolean,
+        ): Boolean {
+            if (!reachedEos || !muxerStarted) {
+                return false
+            }
+            stopMuxer()
+            return isOutputFileValid()
         }
 
         internal fun releasePartialResources(

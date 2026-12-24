@@ -49,6 +49,7 @@ import android.widget.ImageView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.ToggleButton
+import co.elastic.otel.android.instrumentation.replay.R
 import co.elastic.otel.android.replay.ElasticSessionReplay
 import co.elastic.otel.android.replay.ReplayConfiguration
 import java.lang.reflect.Field
@@ -171,11 +172,7 @@ internal object ViewMaskCollector {
             clippedSelfRect
         }
 
-        val directTag = when (view.tag) {
-            ElasticSessionReplay.MASK_VIEW_TAG -> TagOverride.MASK
-            ElasticSessionReplay.UNMASK_VIEW_TAG -> TagOverride.UNMASK
-            else -> TagOverride.NONE
-        }
+        val directTag = resolveDirectTag(view)
         val tagOverride = when {
             inheritedTag == TagOverride.MASK || directTag == TagOverride.MASK -> TagOverride.MASK
             directTag != TagOverride.NONE -> directTag
@@ -190,7 +187,7 @@ internal object ViewMaskCollector {
         // Compute effectiveTag before inspecting overlays so overlay views inherit MASK.
         val matchesMaskClass = tagOverride != TagOverride.MASK &&
             directTag != TagOverride.UNMASK &&
-            matchesAnyClass(view, config.effectiveMaskViewClasses)
+            matchesAnyClass(view, config.maskViewClasses)
         val effectiveTag = if (matchesMaskClass) TagOverride.MASK else tagOverride
 
         if (viewOverlay != null) {
@@ -273,7 +270,7 @@ internal object ViewMaskCollector {
         //    and does not propagate to children.
         val matchedUnmaskClass = effectiveTag != TagOverride.UNMASK &&
             effectiveTag != TagOverride.MASK &&
-            matchesAnyClass(view, config.effectiveUnmaskViewClasses)
+            matchesAnyClass(view, config.unmaskViewClasses)
 
         if (selfMaskRect != null &&
             effectiveTag != TagOverride.UNMASK &&
@@ -516,7 +513,7 @@ internal object ViewMaskCollector {
         return false
     }
 
-    private fun walkViewOverlay(
+    internal fun walkViewOverlay(
         overlay: ViewOverlay,
         viewMatrix: Matrix,
         clipRect: Rect,
@@ -526,52 +523,37 @@ internal object ViewMaskCollector {
         inheritedTag: TagOverride,
         hasActiveLegacyTransform: Boolean,
         out: MutableList<Rect>,
+        overlayViewGroupFieldOverride: Field? = overlayViewGroupField,
+        overlayDrawablesFieldOverride: Field? = overlayDrawablesField,
     ) {
-        val overlayGroup = readOverlayViewGroup(overlay)
-        if (overlayGroup == null) {
-            if (!clipRect.isEmpty) {
-                out.add(Rect(clipRect))
-            }
-            return
-        }
+        // On API 28+ hidden-API restrictions can block mOverlayViewGroup or mDrawables.
+        // Do not emit a full-screen Rect(clipRect) blackout when they are unreadable, because
+        // empty, ripple, and framework-allocated overlays would otherwise blank the whole screen.
+        val overlayGroup = readOverlayViewGroup(overlay, overlayViewGroupFieldOverride) ?: return
 
         if (config.maskAllImages && inheritedTag != TagOverride.UNMASK) {
-            val drawablesField = overlayDrawablesField
-            if (drawablesField == null) {
-                if (!clipRect.isEmpty) {
-                    out.add(Rect(clipRect))
-                }
-            } else {
-                val drawables = try {
-                    drawablesField.get(overlayGroup) as? List<*>
-                } catch (_: Throwable) {
-                    if (!clipRect.isEmpty) {
-                        out.add(Rect(clipRect))
+            val drawables = readOverlayDrawables(overlayGroup, overlayDrawablesFieldOverride)
+            if (drawables != null) {
+                for (entry in drawables) {
+                    val drawable = entry as? Drawable ?: continue
+                    if (!isImageBearingDrawable(drawable)) {
+                        continue
                     }
-                    null
-                }
-                if (drawables != null) {
-                    for (entry in drawables) {
-                        val drawable = entry as? Drawable ?: continue
-                        if (!isImageBearingDrawable(drawable)) {
-                            continue
+                    val bounds = drawable.bounds
+                    if (hasActiveLegacyTransform || bounds.isEmpty) {
+                        if (!clipRect.isEmpty) {
+                            out.add(Rect(clipRect))
                         }
-                        val bounds = drawable.bounds
-                        if (hasActiveLegacyTransform || bounds.isEmpty) {
-                            if (!clipRect.isEmpty) {
-                                out.add(Rect(clipRect))
-                            }
-                        } else {
-                            val mapped = mapRectOutward(
-                                matrix = viewMatrix,
-                                left = bounds.left.toFloat(),
-                                top = bounds.top.toFloat(),
-                                right = bounds.right.toFloat(),
-                                bottom = bounds.bottom.toFloat(),
-                            )
-                            if (mapped.intersect(clipRect) && !mapped.isEmpty) {
-                                out.add(mapped)
-                            }
+                    } else {
+                        val mapped = mapRectOutward(
+                            matrix = viewMatrix,
+                            left = bounds.left.toFloat(),
+                            top = bounds.top.toFloat(),
+                            right = bounds.right.toFloat(),
+                            bottom = bounds.bottom.toFloat(),
+                        )
+                        if (mapped.intersect(clipRect) && !mapped.isEmpty) {
+                            out.add(mapped)
                         }
                     }
                 }
@@ -714,16 +696,26 @@ internal object ViewMaskCollector {
         return false
     }
 
-    internal fun readViewOverlay(view: View, field: Field? = viewOverlayField): ViewOverlay? {
-        if (field != null) {
-            try {
-                return field.get(view) as? ViewOverlay
-            } catch (_: Throwable) {
-                // Hidden-API access failed; fall back to public View.getOverlay().
+    private fun resolveDirectTag(view: View): TagOverride {
+        return when (view.getTag(R.id.elastic_replay_mask_tag)) {
+            ElasticSessionReplay.MASK_VIEW_TAG -> TagOverride.MASK
+            ElasticSessionReplay.UNMASK_VIEW_TAG -> TagOverride.UNMASK
+            else -> when (view.tag) {
+                ElasticSessionReplay.MASK_VIEW_TAG -> TagOverride.MASK
+                ElasticSessionReplay.UNMASK_VIEW_TAG -> TagOverride.UNMASK
+                else -> TagOverride.NONE
             }
         }
+    }
+
+    internal fun readViewOverlay(view: View, field: Field? = viewOverlayField): ViewOverlay? {
+        if (field == null) {
+            return null
+        }
+        // Never fall back to public View.getOverlay(): it lazily allocates a fresh ViewOverlay on
+        // every walked view even when the view has no overlay.
         return try {
-            view.overlay
+            field.get(view) as? ViewOverlay
         } catch (_: Throwable) {
             null
         }
@@ -844,10 +836,29 @@ internal object ViewMaskCollector {
         return if (baseRect == null) mapped else Rect(baseRect).apply { union(mapped) }
     }
 
-    private fun readOverlayViewGroup(overlay: ViewOverlay): ViewGroup? {
-        val field = overlayViewGroupField ?: return null
+    private fun readOverlayViewGroup(
+        overlay: ViewOverlay,
+        field: Field? = overlayViewGroupField,
+    ): ViewGroup? {
+        if (field == null) {
+            return null
+        }
         return try {
             field.get(overlay) as? ViewGroup
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun readOverlayDrawables(
+        overlayGroup: ViewGroup,
+        field: Field? = overlayDrawablesField,
+    ): List<*>? {
+        if (field == null) {
+            return null
+        }
+        return try {
+            field.get(overlayGroup) as? List<*>
         } catch (_: Throwable) {
             null
         }

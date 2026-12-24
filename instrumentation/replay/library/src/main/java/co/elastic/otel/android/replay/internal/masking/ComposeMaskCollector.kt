@@ -36,7 +36,9 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextOverflow
 import co.elastic.otel.android.replay.ElasticSessionReplay
 import co.elastic.otel.android.replay.ReplayConfiguration
+import java.lang.reflect.Field
 import java.lang.reflect.Method
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
@@ -51,6 +53,14 @@ internal object ComposeMaskCollector {
     const val ANDROID_COMPOSE_VIEW_CLASS = "androidx.compose.ui.platform.AndroidComposeView"
 
     private class ReflectionMismatchException(message: String) : RuntimeException(message)
+
+    private class CachedMethod(val method: Method?)
+
+    private class CachedField(val field: Field?)
+
+    private val methodCache = ConcurrentHashMap<Class<*>, ConcurrentHashMap<String, CachedMethod>>()
+
+    private val fieldCache = ConcurrentHashMap<Class<*>, ConcurrentHashMap<String, CachedField>>()
 
     /**
      * Collects mask rectangles for an `AndroidComposeView` in root-view coordinates.
@@ -308,6 +318,18 @@ internal object ComposeMaskCollector {
                 semantics.contains(SemanticsProperties.InputText))
         val hasText = hasTextSemantics || modifierFlags?.hasTextModifier == true
         if (!hasText) {
+            return baseRect
+        }
+
+        // Skip SemanticsActions.GetTextLayoutResult (which triggers MultiParagraph re-layout via
+        // ParagraphLayoutCache.slowCreateTextLayoutResultOrNull on the UI thread) when standard
+        // text modifier inspection already proves neither TextOverflow.Visible nor an active shadow.
+        val needsTextLayoutInspection = modifierFlags == null ||
+            !modifierFlags.hasTextModifier ||
+            modifierFlags.hasVisibleTextOverflow ||
+            modifierFlags.hasTextShadow ||
+            semanticsHasActiveShadow(semantics)
+        if (!needsTextLayoutInspection) {
             return baseRect
         }
 
@@ -676,16 +698,26 @@ internal object ComposeMaskCollector {
         }
     }
 
-    private fun findField(cls: Class<*>, name: String): java.lang.reflect.Field? {
+    private fun findField(cls: Class<*>, name: String): Field? {
+        val classFields = fieldCache[cls] ?: ConcurrentHashMap<String, CachedField>().let {
+            fieldCache.putIfAbsent(cls, it) ?: it
+        }
+        val cached = classFields[name]
+        if (cached != null) {
+            return cached.field
+        }
+        var resolved: Field? = null
         var current: Class<*>? = cls
         while (current != null && current != Any::class.java) {
             try {
-                return current.getDeclaredField(name).apply { isAccessible = true }
+                resolved = current.getDeclaredField(name).apply { isAccessible = true }
+                break
             } catch (_: NoSuchFieldException) {
                 current = current.superclass
             }
         }
-        return null
+        classFields.putIfAbsent(name, CachedField(resolved))
+        return resolved
     }
 
     // TextOverflow.Visible.value in androidx.compose.ui.text.style.TextOverflow (Clip=1, Ellipsis=2, Visible=3).
@@ -697,7 +729,14 @@ internal object ComposeMaskCollector {
     }
 
     private fun findMethod(cls: Class<*>, name: String): Method? {
-        return try {
+        val classMethods = methodCache[cls] ?: ConcurrentHashMap<String, CachedMethod>().let {
+            methodCache.putIfAbsent(cls, it) ?: it
+        }
+        val cached = classMethods[name]
+        if (cached != null) {
+            return cached.method
+        }
+        val resolved = try {
             cls.getMethod(name)
         } catch (_: NoSuchMethodException) {
             try {
@@ -706,5 +745,7 @@ internal object ComposeMaskCollector {
                 null
             }
         }
+        classMethods.putIfAbsent(name, CachedMethod(resolved))
+        return resolved
     }
 }

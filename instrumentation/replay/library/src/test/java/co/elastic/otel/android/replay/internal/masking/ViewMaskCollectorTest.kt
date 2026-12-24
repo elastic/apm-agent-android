@@ -112,7 +112,7 @@ class ViewMaskCollectorTest {
         webView.bottom = 520
         layoutView(hiddenView, 10, 530, 200, 580)
 
-        val rects = ViewMaskCollector.collect(root, ReplayConfiguration(enabled = true))
+        val rects = ViewMaskCollector.collect(root, ReplayConfiguration.builder().setEnabled(true).build())
         assertThat(rects).hasSize(4)
         assertThat(rects).contains(
             Rect(10, 130, 300, 190),
@@ -148,12 +148,12 @@ class ViewMaskCollectorTest {
         layoutView(customMasked, 0, 140, 150, 240)
         layoutView(image, 0, 260, 100, 360)
 
-        val config = ReplayConfiguration(
-            enabled = true,
-            maskAllText = false,
-            maskAllImages = false,
-            maskAllInputs = false,
-        )
+        val config = ReplayConfiguration.builder()
+            .setEnabled(true)
+            .setMaskAllText(false)
+            .setMaskAllImages(false)
+            .setMaskAllInputs(false)
+            .build()
         val rects = ViewMaskCollector.collect(root, config)
         assertThat(rects).containsExactlyInAnyOrder(
             Rect(0, 60, 200, 120),
@@ -181,19 +181,19 @@ class ViewMaskCollectorTest {
         layoutView(password, 10, 130, 300, 190)
 
         // maskAllText=false, maskAllInputs=true (default) -> input & password masked, label readable.
-        val inputsMaskedConfig = ReplayConfiguration(
-            enabled = true,
-            maskAllText = false,
-            maskAllImages = false,
-            maskAllInputs = true,
-        )
+        val inputsMaskedConfig = ReplayConfiguration.builder()
+            .setEnabled(true)
+            .setMaskAllText(false)
+            .setMaskAllImages(false)
+            .setMaskAllInputs(true)
+            .build()
         assertThat(ViewMaskCollector.collect(root, inputsMaskedConfig)).containsExactlyInAnyOrder(
             Rect(10, 60, 300, 120),
             Rect(10, 130, 300, 190),
         )
 
         // maskAllText=false, maskAllInputs=false -> only password stays masked.
-        val inputsUnmaskedConfig = inputsMaskedConfig.copy(maskAllInputs = false)
+        val inputsUnmaskedConfig = inputsMaskedConfig.toBuilder().setMaskAllInputs(false).build()
         assertThat(ViewMaskCollector.collect(root, inputsUnmaskedConfig)).containsExactly(
             Rect(10, 130, 300, 190),
         )
@@ -267,7 +267,7 @@ class ViewMaskCollectorTest {
             composeBoundsInRoot = bounds,
             rootOriginX = 0,
             rootOriginY = 0,
-            config = ReplayConfiguration(enabled = true),
+            config = ReplayConfiguration.builder().setEnabled(true).build(),
             out = out,
         )
 
@@ -311,7 +311,7 @@ class ViewMaskCollectorTest {
         layoutView(passwordInsideUnmasked, 10, 130, 300, 190)
         layoutView(directlyUnmaskedPassword, 10, 200, 300, 260)
 
-        val rects = ViewMaskCollector.collect(root, ReplayConfiguration(enabled = true, maskAllText = true))
+        val rects = ViewMaskCollector.collect(root, ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).build())
         // Default masked text + explicitly masked child (offset by container top=80) + both password fields.
         assertThat(rects).contains(
             Rect(10, 150, 210, 200),
@@ -382,7 +382,7 @@ class ViewMaskCollectorTest {
             clipRect = Rect(0, 0, 400, 600),
             rootOriginX = 0,
             rootOriginY = 0,
-            config = ReplayConfiguration(enabled = true, maskAllText = true),
+            config = ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).build(),
             inheritedTag = ViewMaskCollector.TagOverride.NONE,
             out = out,
         )
@@ -444,7 +444,7 @@ class ViewMaskCollectorTest {
             composeBoundsInRoot = bounds,
             rootOriginX = 0,
             rootOriginY = 0,
-            config = ReplayConfiguration(enabled = true),
+            config = ReplayConfiguration.builder().setEnabled(true).build(),
             out = outMissingSemantics,
         )
         assertThat(outMissingSemantics).containsExactly(bounds)
@@ -466,7 +466,7 @@ class ViewMaskCollectorTest {
             composeBoundsInRoot = bounds,
             rootOriginX = 0,
             rootOriginY = 0,
-            config = ReplayConfiguration(enabled = true),
+            config = ReplayConfiguration.builder().setEnabled(true).build(),
             out = outMissingChildren,
         )
         assertThat(outMissingChildren).containsExactly(bounds)
@@ -488,7 +488,7 @@ class ViewMaskCollectorTest {
             composeBoundsInRoot = bounds,
             rootOriginX = 0,
             rootOriginY = 0,
-            config = ReplayConfiguration(enabled = true, maskAllImages = true),
+            config = ReplayConfiguration.builder().setEnabled(true).setMaskAllImages(true).build(),
             out = outMissingModifier,
         )
         assertThat(outMissingModifier).containsExactly(bounds)
@@ -510,7 +510,7 @@ class ViewMaskCollectorTest {
         password.scaleX = 2f
         password.scaleY = 2f
 
-        val rects = ViewMaskCollector.collect(root, ReplayConfiguration(enabled = true))
+        val rects = ViewMaskCollector.collect(root, ReplayConfiguration.builder().setEnabled(true).build())
         // 100x50 at (50,50) scaled 2x about (0,0) -> (50,50)-(250,150)
         assertThat(rects).containsExactly(Rect(50, 50, 250, 150))
 
@@ -520,7 +520,7 @@ class ViewMaskCollectorTest {
         password.pivotX = 50f
         password.pivotY = 25f
         password.rotation = 90f
-        val rotatedRects = ViewMaskCollector.collect(root, ReplayConfiguration(enabled = true))
+        val rotatedRects = ViewMaskCollector.collect(root, ReplayConfiguration.builder().setEnabled(true).build())
         assertThat(rotatedRects).containsExactly(Rect(75, 25, 125, 125))
     }
 
@@ -542,12 +542,12 @@ class ViewMaskCollectorTest {
         // Child extends to x=260, well outside container right=110.
         layoutView(overflowingPassword, 0, 0, 250, 50)
 
-        val unclippedRects = ViewMaskCollector.collect(root, ReplayConfiguration(enabled = true))
+        val unclippedRects = ViewMaskCollector.collect(root, ReplayConfiguration.builder().setEnabled(true).build())
         assertThat(unclippedRects).containsExactly(Rect(10, 10, 260, 60))
 
         // With clipChildren=true, child is clipped to container bounds.
         container.clipChildren = true
-        val clippedRects = ViewMaskCollector.collect(root, ReplayConfiguration(enabled = true))
+        val clippedRects = ViewMaskCollector.collect(root, ReplayConfiguration.builder().setEnabled(true).build())
         assertThat(clippedRects).containsExactly(Rect(10, 10, 110, 60))
     }
 
@@ -563,7 +563,7 @@ class ViewMaskCollectorTest {
         layoutView(root, 0, 0, 400, 400)
         layoutView(hintOnlyTextView, 20, 30, 220, 80)
 
-        val rects = ViewMaskCollector.collect(root, ReplayConfiguration(enabled = true, maskAllText = true))
+        val rects = ViewMaskCollector.collect(root, ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).build())
         assertThat(rects).containsExactly(Rect(20, 30, 220, 80))
 
         // Compose container tagged MASK with an overflowing child outside container bounds.
@@ -586,7 +586,7 @@ class ViewMaskCollectorTest {
             clipRect = Rect(0, 0, 400, 400),
             rootOriginX = 0,
             rootOriginY = 0,
-            config = ReplayConfiguration(enabled = true),
+            config = ReplayConfiguration.builder().setEnabled(true).build(),
             inheritedTag = ViewMaskCollector.TagOverride.NONE,
             out = composeOut,
         )
@@ -686,7 +686,7 @@ class ViewMaskCollectorTest {
 
         val rects = ViewMaskCollector.collect(
             root,
-            ReplayConfiguration(enabled = true, maskAllText = false, maskAllImages = false, maskAllInputs = false),
+            ReplayConfiguration.builder().setEnabled(true).setMaskAllText(false).setMaskAllImages(false).setMaskAllInputs(false).build(),
         )
         assertThat(rects).containsExactly(Rect(10, 20, 390, 220))
     }
@@ -711,7 +711,7 @@ class ViewMaskCollectorTest {
 
         val rects = ViewMaskCollector.collect(
             root,
-            ReplayConfiguration(enabled = true, maskAllText = false, maskAllImages = false, maskAllInputs = false),
+            ReplayConfiguration.builder().setEnabled(true).setMaskAllText(false).setMaskAllImages(false).setMaskAllInputs(false).build(),
         )
         assertThat(rects).containsExactly(Rect(20, 30, 220, 80))
     }
@@ -743,7 +743,7 @@ class ViewMaskCollectorTest {
 
         val rects = ViewMaskCollector.collect(
             root,
-            ReplayConfiguration(enabled = true, maskAllText = false, maskAllImages = true, maskAllInputs = false),
+            ReplayConfiguration.builder().setEnabled(true).setMaskAllText(false).setMaskAllImages(true).setMaskAllInputs(false).build(),
         )
         assertThat(rects).containsExactlyInAnyOrder(
             Rect(10, 10, 210, 60),
@@ -764,7 +764,7 @@ class ViewMaskCollectorTest {
         layoutView(root, 0, 0, 400, 200)
         layoutView(shadowed, 10, 20, 300, 100)
 
-        val rects = ViewMaskCollector.collect(root, ReplayConfiguration(enabled = true, maskAllText = true))
+        val rects = ViewMaskCollector.collect(root, ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).build())
         assertThat(rects).containsExactly(Rect(10, 20, 300, 100))
     }
 
@@ -788,7 +788,7 @@ class ViewMaskCollectorTest {
 
         val rects = ViewMaskCollector.collect(
             root,
-            ReplayConfiguration(enabled = true, maskAllText = false, maskAllImages = true, maskAllInputs = false),
+            ReplayConfiguration.builder().setEnabled(true).setMaskAllText(false).setMaskAllImages(true).setMaskAllInputs(false).build(),
         )
         assertThat(rects).containsExactlyInAnyOrder(
             Rect(10, 10, 110, 110),
@@ -826,7 +826,7 @@ class ViewMaskCollectorTest {
 
         val rects = ViewMaskCollector.collect(
             root,
-            ReplayConfiguration(enabled = true, maskAllText = false, maskAllImages = true, maskAllInputs = false),
+            ReplayConfiguration.builder().setEnabled(true).setMaskAllText(false).setMaskAllImages(true).setMaskAllInputs(false).build(),
         )
         assertThat(rects).containsExactlyInAnyOrder(
             Rect(10, 10, 210, 110),
@@ -886,7 +886,7 @@ class ViewMaskCollectorTest {
             clipRect = Rect(0, 0, 400, 400),
             rootOriginX = 0,
             rootOriginY = 0,
-            config = ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+            config = ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).setMaskAllImages(false).setMaskAllInputs(false).build(),
             inheritedTag = ViewMaskCollector.TagOverride.NONE,
             out = out,
         )
@@ -940,14 +940,14 @@ class ViewMaskCollectorTest {
             CustomChartContainer::class.java,
         )
         val mutableUnmask = mutableSetOf<Class<out View>>(CustomChartView::class.java)
-        val config = ReplayConfiguration(
-            enabled = true,
-            maskAllText = false,
-            maskAllImages = false,
-            maskAllInputs = false,
-            maskViewClasses = mutableMask,
-            unmaskViewClasses = mutableUnmask,
-        )
+        val config = ReplayConfiguration.builder()
+            .setEnabled(true)
+            .setMaskAllText(false)
+            .setMaskAllImages(false)
+            .setMaskAllInputs(false)
+            .setMaskViewClasses(mutableMask)
+            .setUnmaskViewClasses(mutableUnmask)
+            .build()
         mutableMask.clear()
         mutableUnmask.clear()
 
@@ -997,17 +997,19 @@ class ViewMaskCollectorTest {
         layoutView(childSecretText, 10, 10, 190, 60) // (20, 170, 200, 220) in root
         layoutView(surface, 10, 280, 210, 380)
 
-        val config = ReplayConfiguration(
-            enabled = true,
-            maskAllText = true,
-            maskAllImages = true,
-            maskAllInputs = true,
-            unmaskViewClasses = setOf(
-                CustomBadgeTextView::class.java,
-                BrandContainer::class.java,
-                SurfaceView::class.java,
-            ),
-        )
+        val config = ReplayConfiguration.builder()
+            .setEnabled(true)
+            .setMaskAllText(true)
+            .setMaskAllImages(true)
+            .setMaskAllInputs(true)
+            .setUnmaskViewClasses(
+                setOf(
+                    CustomBadgeTextView::class.java,
+                    BrandContainer::class.java,
+                    SurfaceView::class.java,
+                ),
+            )
+            .build()
 
         val rects = ViewMaskCollector.collect(root, config)
         assertThat(rects).containsExactlyInAnyOrder(
@@ -1041,7 +1043,7 @@ class ViewMaskCollectorTest {
 
         val viewRects = ViewMaskCollector.collect(
             root,
-            ReplayConfiguration(enabled = true, maskAllText = false, maskAllImages = false, maskAllInputs = false),
+            ReplayConfiguration.builder().setEnabled(true).setMaskAllText(false).setMaskAllImages(false).setMaskAllInputs(false).build(),
         )
         assertThat(viewRects).containsExactlyInAnyOrder(
             Rect(10, 10, 110, 60),
@@ -1075,7 +1077,7 @@ class ViewMaskCollectorTest {
             clipRect = Rect(0, 0, 400, 400),
             rootOriginX = 0,
             rootOriginY = 0,
-            config = ReplayConfiguration(enabled = true, maskAllText = false, maskAllImages = false, maskAllInputs = false),
+            config = ReplayConfiguration.builder().setEnabled(true).setMaskAllText(false).setMaskAllImages(false).setMaskAllInputs(false).build(),
             inheritedTag = ViewMaskCollector.TagOverride.NONE,
             out = composeRects,
         )
@@ -1165,7 +1167,7 @@ class ViewMaskCollectorTest {
             clipRect = Rect(0, 0, 400, 300),
             rootOriginX = 0,
             rootOriginY = 0,
-            config = ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+            config = ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).setMaskAllImages(false).setMaskAllInputs(false).build(),
             inheritedTag = ViewMaskCollector.TagOverride.NONE,
             out = out,
         )
@@ -1192,7 +1194,7 @@ class ViewMaskCollectorTest {
             clipRect = Rect(0, 0, 400, 300),
             rootOriginX = 0,
             rootOriginY = 0,
-            config = ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+            config = ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).setMaskAllImages(false).setMaskAllInputs(false).build(),
             inheritedTag = ViewMaskCollector.TagOverride.NONE,
             out = failClosedOut,
         )
@@ -1359,7 +1361,7 @@ class ViewMaskCollectorTest {
             clipRect = Rect(0, 0, 400, 300),
             rootOriginX = 0,
             rootOriginY = 0,
-            config = ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+            config = ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).setMaskAllImages(false).setMaskAllInputs(false).build(),
             inheritedTag = ViewMaskCollector.TagOverride.NONE,
             out = out,
         )
@@ -1413,7 +1415,7 @@ class ViewMaskCollectorTest {
             clipRect = Rect(0, 0, 400, 300),
             rootOriginX = 0,
             rootOriginY = 0,
-            config = ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+            config = ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).setMaskAllImages(false).setMaskAllInputs(false).build(),
             inheritedTag = ViewMaskCollector.TagOverride.NONE,
             out = nonFiniteOut,
         )
@@ -1436,7 +1438,7 @@ class ViewMaskCollectorTest {
             clipRect = Rect(0, 0, 400, 300),
             rootOriginX = 0,
             rootOriginY = 0,
-            config = ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+            config = ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).setMaskAllImages(false).setMaskAllInputs(false).build(),
             inheritedTag = ViewMaskCollector.TagOverride.NONE,
             out = clearedStyleOut,
         )
@@ -1466,7 +1468,7 @@ class ViewMaskCollectorTest {
             clipRect = Rect(0, 0, 400, 300),
             rootOriginX = 0,
             rootOriginY = 0,
-            config = ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+            config = ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).setMaskAllImages(false).setMaskAllInputs(false).build(),
             inheritedTag = ViewMaskCollector.TagOverride.NONE,
             out = clearedSpanOut,
         )
@@ -1488,7 +1490,7 @@ class ViewMaskCollectorTest {
             clipRect = Rect(0, 0, 400, 300),
             rootOriginX = 0,
             rootOriginY = 0,
-            config = ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+            config = ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).setMaskAllImages(false).setMaskAllInputs(false).build(),
             inheritedTag = ViewMaskCollector.TagOverride.NONE,
             out = unreadableOut,
         )
@@ -1567,7 +1569,7 @@ class ViewMaskCollectorTest {
             clipRect = Rect(0, 0, 400, 300),
             rootOriginX = 0,
             rootOriginY = 0,
-            config = ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+            config = ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).setMaskAllImages(false).setMaskAllInputs(false).build(),
             inheritedTag = ViewMaskCollector.TagOverride.NONE,
             out = out,
         )
@@ -1748,7 +1750,7 @@ class ViewMaskCollectorTest {
             clipRect = Rect(0, 0, surfaceWidth, surfaceHeight),
             rootOriginX = 0,
             rootOriginY = 0,
-            config = ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+            config = ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).setMaskAllImages(false).setMaskAllInputs(false).build(),
             inheritedTag = ViewMaskCollector.TagOverride.NONE,
             out = masks,
         )
@@ -1808,12 +1810,12 @@ class ViewMaskCollectorTest {
 
         val rects = ViewMaskCollector.collect(
             root,
-            ReplayConfiguration(
-                enabled = true,
-                maskAllText = false,
-                maskAllImages = true,
-                maskAllInputs = false,
-            ),
+            ReplayConfiguration.builder()
+                .setEnabled(true)
+                .setMaskAllText(false)
+                .setMaskAllImages(true)
+                .setMaskAllInputs(false)
+                .build(),
         )
         assertThat(rects).containsExactlyInAnyOrder(
             Rect(10, 10, 210, 50),
@@ -1852,12 +1854,12 @@ class ViewMaskCollectorTest {
 
         val rects = ViewMaskCollector.collect(
             root,
-            ReplayConfiguration(
-                enabled = true,
-                maskAllText = false,
-                maskAllImages = true,
-                maskAllInputs = false,
-            ),
+            ReplayConfiguration.builder()
+                .setEnabled(true)
+                .setMaskAllText(false)
+                .setMaskAllImages(true)
+                .setMaskAllInputs(false)
+                .build(),
         )
         assertThat(rects).containsExactly(Rect(10, 10, 110, 110))
         bmp.recycle()
@@ -1904,12 +1906,12 @@ class ViewMaskCollectorTest {
 
         val rects = ViewMaskCollector.collect(
             root,
-            ReplayConfiguration(
-                enabled = true,
-                maskAllText = false,
-                maskAllImages = true,
-                maskAllInputs = false,
-            ),
+            ReplayConfiguration.builder()
+                .setEnabled(true)
+                .setMaskAllText(false)
+                .setMaskAllImages(true)
+                .setMaskAllInputs(false)
+                .build(),
         )
         assertThat(rects).containsExactly(Rect(10, 10, 110, 110))
         bmp.recycle()
@@ -1947,7 +1949,7 @@ class ViewMaskCollectorTest {
             clipRect = Rect(0, 0, 400, 300),
             rootOriginX = 0,
             rootOriginY = 0,
-            config = ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = true, maskAllInputs = true),
+            config = ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).setMaskAllImages(true).setMaskAllInputs(true).build(),
             inheritedTag = ViewMaskCollector.TagOverride.NONE,
             out = rects,
         )
@@ -1978,7 +1980,7 @@ class ViewMaskCollectorTest {
 
         val rects = ViewMaskCollector.collect(
             root,
-            ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = true, maskAllInputs = false),
+            ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).setMaskAllImages(true).setMaskAllInputs(false).build(),
         )
         assertThat(rects).containsExactlyInAnyOrder(
             Rect(20, 30, 180, 70),
@@ -2045,7 +2047,7 @@ class ViewMaskCollectorTest {
 
         val masks = ViewMaskCollector.collect(
             root,
-            ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+            ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).setMaskAllImages(false).setMaskAllInputs(false).build(),
         )
         // Must expand to container clip bounds (10, 10, 380, 180) so translated pixels are fully masked.
         assertThat(masks).containsExactly(Rect(10, 10, 380, 180))
@@ -2072,7 +2074,7 @@ class ViewMaskCollectorTest {
         animatedText.animation = alphaAnim
         val alphaMasks = ViewMaskCollector.collect(
             root,
-            ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+            ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).setMaskAllImages(false).setMaskAllInputs(false).build(),
         )
         assertThat(alphaMasks).containsExactly(Rect(20, 30, 150, 80))
     }
@@ -2115,7 +2117,7 @@ class ViewMaskCollectorTest {
 
         val rects = ViewMaskCollector.collect(
             root,
-            ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+            ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).setMaskAllImages(false).setMaskAllInputs(false).build(),
         )
         assertThat(rects).containsExactlyInAnyOrder(
             Rect(10, 10, 180, 60),
@@ -2160,7 +2162,7 @@ class ViewMaskCollectorTest {
         // ViewMaskCollector must still mask the transition-retained child.
         val masks = ViewMaskCollector.collect(
             root,
-            ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+            ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).setMaskAllImages(false).setMaskAllInputs(false).build(),
         )
         assertThat(masks).containsExactly(Rect(20, 30, 280, 90))
 
@@ -2182,7 +2184,7 @@ class ViewMaskCollectorTest {
         root.endViewTransition(secretText)
         val postTransitionMasks = ViewMaskCollector.collect(
             root,
-            ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+            ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).setMaskAllImages(false).setMaskAllInputs(false).build(),
         )
         assertThat(postTransitionMasks).isEmpty()
     }
@@ -2215,7 +2217,7 @@ class ViewMaskCollectorTest {
 
         val rects = ViewMaskCollector.collect(
             root,
-            ReplayConfiguration(enabled = true, maskAllText = false, maskAllImages = true, maskAllInputs = false),
+            ReplayConfiguration.builder().setEnabled(true).setMaskAllText(false).setMaskAllImages(true).setMaskAllInputs(false).build(),
         )
         assertThat(rects).containsExactlyInAnyOrder(
             Rect(10, 10, 70, 70),
@@ -2273,7 +2275,7 @@ class ViewMaskCollectorTest {
 
         val masks = ViewMaskCollector.collect(
             root,
-            ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+            ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).setMaskAllImages(false).setMaskAllInputs(false).build(),
         )
         assertThat(masks).containsExactly(Rect(20, 30, 280, 90))
 
@@ -2297,7 +2299,7 @@ class ViewMaskCollectorTest {
         assertThat(
             ViewMaskCollector.collect(
                 root,
-                ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+                ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).setMaskAllImages(false).setMaskAllInputs(false).build(),
             ),
         ).isEmpty()
     }
@@ -2329,13 +2331,13 @@ class ViewMaskCollectorTest {
 
         val masks = ViewMaskCollector.collect(
             root,
-            ReplayConfiguration(
-                enabled = true,
-                maskAllText = false,
-                maskAllImages = false,
-                maskAllInputs = false,
-                unmaskViewClasses = setOf(TextView::class.java),
-            ),
+            ReplayConfiguration.builder()
+                .setEnabled(true)
+                .setMaskAllText(false)
+                .setMaskAllImages(false)
+                .setMaskAllInputs(false)
+                .setUnmaskViewClasses(setOf(TextView::class.java))
+                .build(),
         )
         assertThat(masks).containsExactlyInAnyOrder(
             Rect(10, 10, 200, 60),
@@ -2362,7 +2364,7 @@ class ViewMaskCollectorTest {
 
         val masks = ViewMaskCollector.collect(
             root,
-            ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+            ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).setMaskAllImages(false).setMaskAllInputs(false).build(),
         )
         assertThat(masks).containsExactly(Rect(20, 30, 220, 80))
 
@@ -2374,7 +2376,7 @@ class ViewMaskCollectorTest {
 
         val stillAttachedMasks = ViewMaskCollector.collect(
             root,
-            ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+            ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).setMaskAllImages(false).setMaskAllInputs(false).build(),
         )
         assertThat(stillAttachedMasks).containsExactly(Rect(20, 30, 220, 80))
     }
@@ -2414,7 +2416,7 @@ class ViewMaskCollectorTest {
 
         val masks = ViewMaskCollector.collect(
             root,
-            ReplayConfiguration(enabled = true, maskAllText = true, maskAllImages = false, maskAllInputs = false),
+            ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).setMaskAllImages(false).setMaskAllInputs(false).build(),
         )
         val maskPaint = Paint().apply {
             color = Color.WHITE
@@ -2475,7 +2477,7 @@ class ViewMaskCollectorTest {
 
         val masks = ViewMaskCollector.collect(
             root,
-            ReplayConfiguration(enabled = true, maskAllText = false, maskAllImages = true, maskAllInputs = false),
+            ReplayConfiguration.builder().setEnabled(true).setMaskAllText(false).setMaskAllImages(true).setMaskAllInputs(false).build(),
         )
         val maskPaint = Paint().apply {
             color = Color.WHITE
@@ -2499,16 +2501,209 @@ class ViewMaskCollectorTest {
     }
 
     @Test
-    fun `readViewOverlay falls back to public View getOverlay when hidden API field is unavailable`() {
+    fun `blocked ViewOverlay hidden API fields never lazily allocate overlay or emit full-screen blackout`() {
+        val context = RuntimeEnvironment.getApplication()
+        val untouchedRoot = FrameLayout(context)
+        layoutView(untouchedRoot, 0, 0, 300, 200)
+
+        // When mOverlay is blocked, readViewOverlay returns null without calling public view.overlay
+        // (which would lazily allocate an empty ViewOverlay on every walked view).
+        assertThat(ViewMaskCollector.readViewOverlay(untouchedRoot, field = null)).isNull()
+        assertThat(ViewMaskCollector.readViewOverlay(untouchedRoot)).isNull()
+
+        // When a view has an empty or ripple overlay and mOverlayViewGroup is blocked on API 28+,
+        // walkViewOverlay must not emit a full-screen Rect(clipRect) blackout.
+        val rootWithOverlay = FrameLayout(context)
+        val overlaySecret = TextView(context).apply { text = "OVERLAY_SECRET" }
+        layoutView(rootWithOverlay, 0, 0, 300, 200)
+        layoutView(overlaySecret, 15, 25, 180, 75)
+        val overlay = rootWithOverlay.overlay
+        overlay.add(overlaySecret)
+        val clipRect = Rect(0, 0, 300, 200)
+        val config = ReplayConfiguration.builder().setEnabled(true).build()
+
+        val blockedGroupRects = mutableListOf<Rect>()
+        ViewMaskCollector.walkViewOverlay(
+            overlay = overlay,
+            viewMatrix = Matrix(),
+            clipRect = clipRect,
+            rootOriginX = 0,
+            rootOriginY = 0,
+            config = config,
+            inheritedTag = ViewMaskCollector.TagOverride.NONE,
+            hasActiveLegacyTransform = false,
+            out = blockedGroupRects,
+            overlayViewGroupFieldOverride = null,
+        )
+        assertThat(blockedGroupRects).isEmpty()
+
+        // When mOverlayViewGroup succeeds but mDrawables is blocked, do not black out clipRect,
+        // while still masking child Views added to ViewGroupOverlay via public ViewGroup APIs.
+        val blockedDrawablesRects = mutableListOf<Rect>()
+        ViewMaskCollector.walkViewOverlay(
+            overlay = overlay,
+            viewMatrix = Matrix(),
+            clipRect = clipRect,
+            rootOriginX = 0,
+            rootOriginY = 0,
+            config = config,
+            inheritedTag = ViewMaskCollector.TagOverride.NONE,
+            hasActiveLegacyTransform = false,
+            out = blockedDrawablesRects,
+            overlayDrawablesFieldOverride = null,
+        )
+        assertThat(blockedDrawablesRects).containsExactly(Rect(15, 25, 180, 75))
+    }
+
+    @Test
+    fun `programmatic keyed mask tag preserves untyped view tag, supports XML android tag fallback, and overrides XML tag`() {
         val context = RuntimeEnvironment.getApplication()
         val root = FrameLayout(context)
-        val overlaySecret = TextView(context).apply { text = "OVERLAY_SECRET" }
-        layoutView(root, 0, 0, 300, 200)
-        layoutView(overlaySecret, 15, 25, 180, 75)
-        root.overlay.add(overlaySecret)
 
-        val overlay = ViewMaskCollector.readViewOverlay(root, field = null)
-        assertThat(overlay).isSameAs(root.overlay)
+        val xmlMasked = View(context).apply { tag = ElasticSessionReplay.MASK_VIEW_TAG }
+        val xmlMaskedThenProgrammaticallyUnmasked = TextView(context).apply {
+            text = "Visible override"
+            tag = ElasticSessionReplay.MASK_VIEW_TAG
+            ElasticSessionReplay.unmaskView(this)
+        }
+        val appTaggedAndMasked = View(context).apply {
+            tag = "app-custom-holder"
+            ElasticSessionReplay.maskView(this)
+        }
+
+        root.addView(xmlMasked)
+        root.addView(xmlMaskedThenProgrammaticallyUnmasked)
+        root.addView(appTaggedAndMasked)
+        layoutView(root, 0, 0, 400, 300)
+        layoutView(xmlMasked, 10, 10, 100, 60)
+        layoutView(xmlMaskedThenProgrammaticallyUnmasked, 10, 70, 200, 120)
+        layoutView(appTaggedAndMasked, 10, 130, 150, 180)
+
+        assertThat(appTaggedAndMasked.tag).isEqualTo("app-custom-holder")
+        assertThat(xmlMaskedThenProgrammaticallyUnmasked.tag).isEqualTo(ElasticSessionReplay.MASK_VIEW_TAG)
+
+        val rects = ViewMaskCollector.collect(
+            root,
+            ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).build(),
+        )
+        assertThat(rects).containsExactlyInAnyOrder(
+            Rect(10, 10, 100, 60),
+            Rect(10, 130, 150, 180),
+        )
+    }
+
+    @Test
+    fun `ComposeMaskCollector skips GetTextLayoutResult fast path for clipped text without shadow and still inspects visible overflow or shadow`() {
+        class FakeTextStringSimpleElement(
+            @JvmField val overflow: Int,
+            @JvmField val style: TextStyle,
+        ) : androidx.compose.ui.Modifier.Element
+
+        class FakeModifierInfo(val modifier: Any)
+
+        var clippedLayoutCalls = 0
+        val clippedNode = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(10f, 10f, 160f, 50f),
+            semantics = SemanticsConfiguration().apply {
+                set(SemanticsProperties.Text, listOf(AnnotatedString("Normal clipped text")))
+                set(
+                    SemanticsActions.GetTextLayoutResult,
+                    AccessibilityAction(null) {
+                        clippedLayoutCalls++
+                        false
+                    },
+                )
+            },
+            modifiers = listOf(FakeModifierInfo(FakeTextStringSimpleElement(overflow = 1, style = TextStyle.Default))),
+        )
+
+        var visibleOverflowLayoutCalls = 0
+        val visibleOverflowNode = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(10f, 70f, 160f, 110f),
+            semantics = SemanticsConfiguration().apply {
+                set(SemanticsProperties.Text, listOf(AnnotatedString("Visible overflow text")))
+                set(
+                    SemanticsActions.GetTextLayoutResult,
+                    AccessibilityAction(null) {
+                        visibleOverflowLayoutCalls++
+                        false
+                    },
+                )
+            },
+            modifiers = listOf(
+                FakeModifierInfo(
+                    FakeTextStringSimpleElement(
+                        overflow = ComposeMaskCollector.TEXT_OVERFLOW_VISIBLE_VALUE,
+                        style = TextStyle.Default,
+                    ),
+                ),
+            ),
+        )
+
+        var shadowedLayoutCalls = 0
+        val shadowedNode = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(10f, 130f, 160f, 170f),
+            semantics = SemanticsConfiguration().apply {
+                set(SemanticsProperties.Text, listOf(AnnotatedString("Shadowed text")))
+                set(
+                    SemanticsActions.GetTextLayoutResult,
+                    AccessibilityAction(null) {
+                        shadowedLayoutCalls++
+                        false
+                    },
+                )
+            },
+            modifiers = listOf(
+                FakeModifierInfo(
+                    FakeTextStringSimpleElement(
+                        overflow = 1,
+                        style = TextStyle(shadow = Shadow(color = ComposeColor.Black, offset = Offset(4f, 4f), blurRadius = 2f)),
+                    ),
+                ),
+            ),
+        )
+
+        val clipRect = Rect(0, 0, 300, 300)
+        val config = ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).build()
+
+        val clippedOut = mutableListOf<Rect>()
+        ComposeMaskCollector.walkNode(
+            node = clippedNode,
+            clipRect = clipRect,
+            rootOriginX = 0,
+            rootOriginY = 0,
+            config = config,
+            inheritedTag = ViewMaskCollector.TagOverride.NONE,
+            out = clippedOut,
+        )
+        assertThat(clippedLayoutCalls).isEqualTo(0)
+        assertThat(clippedOut).containsExactly(Rect(10, 10, 160, 50))
+
+        val visibleOut = mutableListOf<Rect>()
+        ComposeMaskCollector.walkNode(
+            node = visibleOverflowNode,
+            clipRect = clipRect,
+            rootOriginX = 0,
+            rootOriginY = 0,
+            config = config,
+            inheritedTag = ViewMaskCollector.TagOverride.NONE,
+            out = visibleOut,
+        )
+        assertThat(visibleOverflowLayoutCalls).isEqualTo(1)
+        assertThat(visibleOut).containsExactly(clipRect)
+
+        val shadowOut = mutableListOf<Rect>()
+        ComposeMaskCollector.walkNode(
+            node = shadowedNode,
+            clipRect = clipRect,
+            rootOriginX = 0,
+            rootOriginY = 0,
+            config = config,
+            inheritedTag = ViewMaskCollector.TagOverride.NONE,
+            out = shadowOut,
+        )
+        assertThat(shadowedLayoutCalls).isEqualTo(1)
+        assertThat(shadowOut).containsExactly(clipRect)
     }
 
     @Test

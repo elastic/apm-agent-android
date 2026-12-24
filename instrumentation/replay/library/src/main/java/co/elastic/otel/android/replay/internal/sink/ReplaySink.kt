@@ -19,7 +19,6 @@
 package co.elastic.otel.android.replay.internal.sink
 
 import co.elastic.otel.android.replay.internal.capture.CapturedFrame
-import co.elastic.otel.android.replay.internal.window.TouchPoint
 import java.io.Closeable
 
 /**
@@ -32,8 +31,6 @@ internal interface ReplaySink : Closeable {
     fun startSegment(sessionId: String?, segmentId: String)
 
     fun onFrame(frame: CapturedFrame)
-
-    fun onTouch(touch: TouchPoint, screenName: String?, scale: Float)
 
     fun flush()
 }

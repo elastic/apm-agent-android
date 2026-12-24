@@ -24,7 +24,7 @@ import java.util.Collections
 /**
  * Feature-flagged configuration for Android session replay (`mp4/h264`).
  * Disabled by default ([enabled] = false) so adding the instrumentation has zero runtime cost
- * until explicitly enabled.
+ * until explicitly enabled. Use [builder] (or [toBuilder]) to construct instances.
  *
  * **Permissions:** Session replay adds no Android manifest permissions — `PixelCopy` and
  * `View.draw` only capture windows belonging to the host application.
@@ -51,61 +51,165 @@ import java.util.Collections
  * 5. [unmaskViewClasses] suppresses default `maskAll*` rules on the matched view itself without
  *    propagating to children.
  */
-data class ReplayConfiguration(
-    val enabled: Boolean = false,
-    val frameRate: Int = DEFAULT_FRAME_RATE,
-    val scale: Float = DEFAULT_SCALE,
-    val videoBitRate: Int = DEFAULT_VIDEO_BIT_RATE,
-    val segmentDurationMs: Long = DEFAULT_SEGMENT_DURATION_MS,
-    val maskAllText: Boolean = true,
-    val maskAllImages: Boolean = true,
-    val maskAllInputs: Boolean = true,
-    val sampleRate: Double = DEFAULT_SAMPLE_RATE,
-    val maxChunkBytes: Int = DEFAULT_MAX_CHUNK_BYTES,
-    val maskViewClasses: Set<Class<out View>> = emptySet(),
+class ReplayConfiguration internal constructor(builder: Builder) {
+
+    val enabled: Boolean = builder.enabled
+    val frameRate: Int = builder.frameRate
+    val scale: Float = builder.scale
+    val videoBitRate: Int = builder.videoBitRate
+    val segmentDurationMs: Long = builder.segmentDurationMs
+    val maskAllText: Boolean = builder.maskAllText
+    val maskAllImages: Boolean = builder.maskAllImages
+    val maskAllInputs: Boolean = builder.maskAllInputs
+    val sampleRate: Double = builder.sampleRate
+    val maxChunkBytes: Int = builder.maxChunkBytes
+    val maskViewClasses: Set<Class<out View>> = copyImmutableSet(builder.maskViewClasses)
+
     /**
      * View classes whose default `maskAll*` masking is suppressed on the matched view itself.
      * Matching uses [Class.isInstance], so subclasses also match (for example,
      * `TextView::class.java` also unmasks non-password `EditText`). Password inputs, opaque
      * surfaces, [maskViewClasses], and `MASK` tags still take precedence.
      */
-    val unmaskViewClasses: Set<Class<out View>> = emptySet(),
-) {
-    internal val effectiveMaskViewClasses: Set<Class<out View>> =
-        if (maskViewClasses.isEmpty()) emptySet() else Collections.unmodifiableSet(LinkedHashSet(maskViewClasses))
+    val unmaskViewClasses: Set<Class<out View>> = copyImmutableSet(builder.unmaskViewClasses)
 
-    internal val effectiveUnmaskViewClasses: Set<Class<out View>> =
-        if (unmaskViewClasses.isEmpty()) emptySet() else Collections.unmodifiableSet(LinkedHashSet(unmaskViewClasses))
+    fun toBuilder(): Builder = Builder(this)
 
-    internal fun withImmutableClassSets(): ReplayConfiguration {
-        return if (maskViewClasses === effectiveMaskViewClasses && unmaskViewClasses === effectiveUnmaskViewClasses) {
-            this
-        } else {
-            copy(
-                maskViewClasses = effectiveMaskViewClasses,
-                unmaskViewClasses = effectiveUnmaskViewClasses,
-            )
-        }
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is ReplayConfiguration) return false
+        return enabled == other.enabled &&
+            frameRate == other.frameRate &&
+            scale == other.scale &&
+            videoBitRate == other.videoBitRate &&
+            segmentDurationMs == other.segmentDurationMs &&
+            maskAllText == other.maskAllText &&
+            maskAllImages == other.maskAllImages &&
+            maskAllInputs == other.maskAllInputs &&
+            sampleRate == other.sampleRate &&
+            maxChunkBytes == other.maxChunkBytes &&
+            maskViewClasses == other.maskViewClasses &&
+            unmaskViewClasses == other.unmaskViewClasses
     }
 
-    init {
-        require(frameRate in MIN_FRAME_RATE..MAX_FRAME_RATE) {
-            "frameRate must be between $MIN_FRAME_RATE and $MAX_FRAME_RATE, got $frameRate"
+    override fun hashCode(): Int {
+        var result = enabled.hashCode()
+        result = 31 * result + frameRate
+        result = 31 * result + scale.hashCode()
+        result = 31 * result + videoBitRate
+        result = 31 * result + segmentDurationMs.hashCode()
+        result = 31 * result + maskAllText.hashCode()
+        result = 31 * result + maskAllImages.hashCode()
+        result = 31 * result + maskAllInputs.hashCode()
+        result = 31 * result + sampleRate.hashCode()
+        result = 31 * result + maxChunkBytes
+        result = 31 * result + maskViewClasses.hashCode()
+        result = 31 * result + unmaskViewClasses.hashCode()
+        return result
+    }
+
+    override fun toString(): String {
+        return "ReplayConfiguration(" +
+            "enabled=$enabled, " +
+            "frameRate=$frameRate, " +
+            "scale=$scale, " +
+            "videoBitRate=$videoBitRate, " +
+            "segmentDurationMs=$segmentDurationMs, " +
+            "maskAllText=$maskAllText, " +
+            "maskAllImages=$maskAllImages, " +
+            "maskAllInputs=$maskAllInputs, " +
+            "sampleRate=$sampleRate, " +
+            "maxChunkBytes=$maxChunkBytes, " +
+            "maskViewClasses=$maskViewClasses, " +
+            "unmaskViewClasses=$unmaskViewClasses)"
+    }
+
+    class Builder {
+        internal var enabled: Boolean = false
+        internal var frameRate: Int = DEFAULT_FRAME_RATE
+        internal var scale: Float = DEFAULT_SCALE
+        internal var videoBitRate: Int = DEFAULT_VIDEO_BIT_RATE
+        internal var segmentDurationMs: Long = DEFAULT_SEGMENT_DURATION_MS
+        internal var maskAllText: Boolean = true
+        internal var maskAllImages: Boolean = true
+        internal var maskAllInputs: Boolean = true
+        internal var sampleRate: Double = DEFAULT_SAMPLE_RATE
+        internal var maxChunkBytes: Int = DEFAULT_MAX_CHUNK_BYTES
+        internal var maskViewClasses: Set<Class<out View>> = emptySet()
+        internal var unmaskViewClasses: Set<Class<out View>> = emptySet()
+
+        constructor()
+
+        internal constructor(source: ReplayConfiguration) {
+            enabled = source.enabled
+            frameRate = source.frameRate
+            scale = source.scale
+            videoBitRate = source.videoBitRate
+            segmentDurationMs = source.segmentDurationMs
+            maskAllText = source.maskAllText
+            maskAllImages = source.maskAllImages
+            maskAllInputs = source.maskAllInputs
+            sampleRate = source.sampleRate
+            maxChunkBytes = source.maxChunkBytes
+            maskViewClasses = source.maskViewClasses
+            unmaskViewClasses = source.unmaskViewClasses
         }
-        require(scale in MIN_SCALE..MAX_SCALE) {
-            "scale must be between $MIN_SCALE and $MAX_SCALE, got $scale"
+
+        fun setEnabled(enabled: Boolean): Builder = apply { this.enabled = enabled }
+
+        fun setFrameRate(frameRate: Int): Builder = apply { this.frameRate = frameRate }
+
+        fun setScale(scale: Float): Builder = apply { this.scale = scale }
+
+        fun setVideoBitRate(videoBitRate: Int): Builder = apply { this.videoBitRate = videoBitRate }
+
+        fun setSegmentDurationMs(segmentDurationMs: Long): Builder =
+            apply { this.segmentDurationMs = segmentDurationMs }
+
+        fun setMaskAllText(maskAllText: Boolean): Builder = apply { this.maskAllText = maskAllText }
+
+        fun setMaskAllImages(maskAllImages: Boolean): Builder = apply { this.maskAllImages = maskAllImages }
+
+        fun setMaskAllInputs(maskAllInputs: Boolean): Builder = apply { this.maskAllInputs = maskAllInputs }
+
+        fun setSampleRate(sampleRate: Double): Builder = apply { this.sampleRate = sampleRate }
+
+        fun setMaxChunkBytes(maxChunkBytes: Int): Builder = apply { this.maxChunkBytes = maxChunkBytes }
+
+        fun setMaskViewClasses(maskViewClasses: Set<Class<out View>>): Builder = apply {
+            this.maskViewClasses = copyImmutableSet(maskViewClasses)
         }
-        require(videoBitRate > 0) {
-            "videoBitRate must be positive, got $videoBitRate"
+
+        /**
+         * View classes whose default `maskAll*` masking is suppressed on the matched view itself.
+         * Matching uses [Class.isInstance], so subclasses also match (for example,
+         * `TextView::class.java` also unmasks non-password `EditText`). Password inputs, opaque
+         * surfaces, [maskViewClasses], and `MASK` tags still take precedence.
+         */
+        fun setUnmaskViewClasses(unmaskViewClasses: Set<Class<out View>>): Builder = apply {
+            this.unmaskViewClasses = copyImmutableSet(unmaskViewClasses)
         }
-        require(segmentDurationMs >= MIN_SEGMENT_DURATION_MS) {
-            "segmentDurationMs must be at least $MIN_SEGMENT_DURATION_MS, got $segmentDurationMs"
-        }
-        require(sampleRate in 0.0..1.0) {
-            "sampleRate must be between 0.0 and 1.0, got $sampleRate"
-        }
-        require(maxChunkBytes >= MIN_CHUNK_BYTES) {
-            "maxChunkBytes must be at least $MIN_CHUNK_BYTES, got $maxChunkBytes"
+
+        fun build(): ReplayConfiguration {
+            require(frameRate in MIN_FRAME_RATE..MAX_FRAME_RATE) {
+                "frameRate must be between $MIN_FRAME_RATE and $MAX_FRAME_RATE, got $frameRate"
+            }
+            require(scale in MIN_SCALE..MAX_SCALE) {
+                "scale must be between $MIN_SCALE and $MAX_SCALE, got $scale"
+            }
+            require(videoBitRate > 0) {
+                "videoBitRate must be positive, got $videoBitRate"
+            }
+            require(segmentDurationMs >= MIN_SEGMENT_DURATION_MS) {
+                "segmentDurationMs must be at least $MIN_SEGMENT_DURATION_MS, got $segmentDurationMs"
+            }
+            require(sampleRate in 0.0..1.0) {
+                "sampleRate must be between 0.0 and 1.0, got $sampleRate"
+            }
+            require(maxChunkBytes >= MIN_CHUNK_BYTES) {
+                "maxChunkBytes must be at least $MIN_CHUNK_BYTES, got $maxChunkBytes"
+            }
+            return ReplayConfiguration(this)
         }
     }
 
@@ -124,6 +228,17 @@ data class ReplayConfiguration(
         const val MIN_CHUNK_BYTES: Int = 1_024
 
         @JvmStatic
-        fun disabled(): ReplayConfiguration = ReplayConfiguration(enabled = false)
+        fun builder(): Builder = Builder()
+
+        @JvmStatic
+        fun disabled(): ReplayConfiguration = Builder().setEnabled(false).build()
+
+        private fun copyImmutableSet(classes: Set<Class<out View>>): Set<Class<out View>> {
+            return if (classes.isEmpty()) {
+                emptySet()
+            } else {
+                Collections.unmodifiableSet(LinkedHashSet(classes))
+            }
+        }
     }
 }

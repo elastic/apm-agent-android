@@ -38,7 +38,10 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.ResolvedTextDirection
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import co.elastic.otel.android.replay.ElasticSessionReplay
 import co.elastic.otel.android.replay.ReplayConfiguration
 import java.lang.reflect.Field
@@ -310,15 +313,21 @@ internal object ComposeMaskCollector {
         )
     }
 
+    internal data class LocalBox(
+        val left: Float,
+        val top: Float,
+        val right: Float,
+        val bottom: Float,
+    )
+
     /**
-     * Expands a masked Compose text node's rectangle when painted glyphs or text shadows can extend
-     * outside [LayoutCoordinates.boundsInWindow].
+     * Expands a masked Compose text node's rectangle when painted glyphs, strokes, or shadows can
+     * extend outside [LayoutCoordinates.boundsInWindow].
      *
-     * For [TextOverflow.Visible], fails closed to [clipRect] whenever the painted extent cannot be
-     * proven to fit inside the node's layout bounds (including when `GetTextLayoutResult` is
-     * unavailable or `softWrap = false` causes `ParagraphLayoutCache.slowCreateTextLayoutResultOrNull`
-     * to return a wrapped synthetic layout). For active `TextStyle`/`SpanStyle` shadows, expands
-     * by shadow offset and blur radius (or fails closed to [clipRect] if extents cannot be mapped).
+     * For [TextOverflow.Visible], bounds the mask to the text's laid-out paint box (or, for
+     * unwrapped single-line text without a [TextLayoutResult], to that line's horizontal strip
+     * within [clipRect]) and intersects with [clipRect] so scrolled-off rows never black out the
+     * viewport. Falls back to [clipRect] only when bounded extents cannot be established.
      */
     private fun expandForTextPaintBounds(
         baseRect: Rect?,
@@ -369,25 +378,38 @@ internal object ComposeMaskCollector {
                 if (!isVisibleOverflow && activeShadows.isEmpty() && activeStrokes.isEmpty()) {
                     continue
                 }
-                if (isVisibleOverflow && !isVisibleOverflowProvenToFit(result, coords)) {
-                    return Rect(clipRect)
-                }
-                if (activeShadows.isEmpty() && activeStrokes.isEmpty()) {
-                    continue
-                }
                 if (result.lineCount == 0 && result.layoutInput.text.isEmpty()) {
                     continue
                 }
-
-                // Always expand for active shadows/strokes regardless of hasVisualOverflow/overflow:
-                // ParagraphLayoutCache.slowCreateTextLayoutResultOrNull() lays out its synthetic
-                // MultiParagraph with wider constraints than layoutSize, causing false-positive
-                // didOverflowWidth on fitting Text(String) whose draw() does not clip the canvas.
                 if (coords == null) {
                     return Rect(clipRect)
                 }
+
                 val layoutWidth = result.size.width.toFloat()
                 val layoutHeight = result.size.height.toFloat()
+                if (!layoutWidth.isFinite() || !layoutHeight.isFinite() ||
+                    layoutWidth < 0f || layoutHeight < 0f
+                ) {
+                    return Rect(clipRect)
+                }
+
+                val contentBox = if (isVisibleOverflow) {
+                    computeVisibleOverflowLocalBounds(result)
+                        ?: return horizontalStripOrClipFallback(
+                            coords = coords,
+                            clipRect = clipRect,
+                            rootOriginX = rootOriginX,
+                            rootOriginY = rootOriginY,
+                            allowHorizontalStrip = !result.layoutInput.softWrap &&
+                                activeShadows.isEmpty() &&
+                                activeStrokes.isEmpty() &&
+                                (result.layoutInput.maxLines == 1 ||
+                                    result.layoutInput.text.indexOf('\n') < 0),
+                        )
+                } else {
+                    LocalBox(0f, 0f, layoutWidth, layoutHeight)
+                }
+
                 var maxStrokePad = 0f
                 for (stroke in activeStrokes) {
                     val pad = computeStrokeOutset(stroke)
@@ -396,10 +418,14 @@ internal object ComposeMaskCollector {
                     }
                     maxStrokePad = max(maxStrokePad, pad)
                 }
-                var minLeft = -maxStrokePad
-                var minTop = -maxStrokePad
-                var maxRight = layoutWidth + maxStrokePad
-                var maxBottom = layoutHeight + maxStrokePad
+                val baseLeft = contentBox.left - maxStrokePad
+                val baseTop = contentBox.top - maxStrokePad
+                val baseRight = contentBox.right + maxStrokePad
+                val baseBottom = contentBox.bottom + maxStrokePad
+                var minLeft = baseLeft
+                var minTop = baseTop
+                var maxRight = baseRight
+                var maxBottom = baseBottom
                 for (shadow in activeShadows) {
                     val dx = shadow.offset.x
                     val dy = shadow.offset.y
@@ -407,11 +433,11 @@ internal object ComposeMaskCollector {
                     if (!dx.isFinite() || !dy.isFinite() || !blur.isFinite()) {
                         return Rect(clipRect)
                     }
-                    val pad = max(0f, blur) + maxStrokePad
-                    minLeft = min(minLeft, dx - pad)
-                    minTop = min(minTop, dy - pad)
-                    maxRight = max(maxRight, layoutWidth + dx + pad)
-                    maxBottom = max(maxBottom, layoutHeight + dy + pad)
+                    val pad = max(0f, blur)
+                    minLeft = min(minLeft, baseLeft + dx - pad)
+                    minTop = min(minTop, baseTop + dy - pad)
+                    maxRight = max(maxRight, baseRight + dx + pad)
+                    maxBottom = max(maxBottom, baseBottom + dy + pad)
                 }
 
                 if (!minLeft.isFinite() || !minTop.isFinite() ||
@@ -445,73 +471,188 @@ internal object ComposeMaskCollector {
             return expanded
         }
 
-        // No TextLayoutResult available: fail closed to the Compose surface if the text modifier
-        // or semantics declare visible overflow or an active shadow/stroke (or if reflection fails).
-        if (modifierFlags?.hasVisibleTextOverflow == true ||
-            modifierFlags?.hasTextPaintOutset == true ||
+        // No TextLayoutResult available: bound single-line unwrapped TextOverflow.Visible to its
+        // horizontal row strip when axis-aligned; otherwise fail closed to clipRect.
+        val hasPaintOutset = modifierFlags?.hasTextPaintOutset == true ||
             semanticsHasActivePaintOutset(semantics)
-        ) {
-            return Rect(clipRect)
+        if (modifierFlags?.hasVisibleTextOverflow == true || hasPaintOutset) {
+            return horizontalStripOrClipFallback(
+                coords = coords,
+                clipRect = clipRect,
+                rootOriginX = rootOriginX,
+                rootOriginY = rootOriginY,
+                allowHorizontalStrip = !hasPaintOutset &&
+                    modifierFlags?.isSingleLineHorizontalOverflow == true,
+            )
         }
         return baseRect
     }
 
-    internal fun isVisibleOverflowProvenToFit(
-        result: TextLayoutResult,
-        coords: LayoutCoordinates?,
-    ): Boolean {
-        if (coords == null) {
-            return false
-        }
+    internal fun computeVisibleOverflowLocalBounds(result: TextLayoutResult): LocalBox? {
         val layoutWidth = result.size.width.toFloat()
         val layoutHeight = result.size.height.toFloat()
         if (!layoutWidth.isFinite() || !layoutHeight.isFinite() ||
             layoutWidth < 0f || layoutHeight < 0f
         ) {
-            return false
+            return null
         }
         if (result.lineCount == 0) {
-            return result.layoutInput.text.isEmpty()
-        }
-        if (result.didOverflowHeight) {
-            return false
-        }
-        val mpHeight = result.multiParagraph.height
-        if (!mpHeight.isFinite() || mpHeight > layoutHeight) {
-            return false
-        }
-        val maxIntrinsicWidth = try {
-            result.multiParagraph.intrinsics.maxIntrinsicWidth
-        } catch (_: Throwable) {
-            Float.NaN
-        }
-        // ParagraphLayoutCache.slowCreateTextLayoutResultOrNull() ignores softWrap = false and
-        // wraps its synthetic MultiParagraph into raw parent constraints, so didOverflowWidth can
-        // be false even when the drawn single line overflows horizontally. Conversely, when
-        // prevConstraints.maxWidth > layoutWidth on fitting short text, didOverflowWidth can be
-        // true even when maxIntrinsicWidth <= layoutWidth.
-        if (!result.layoutInput.softWrap) {
-            if (!maxIntrinsicWidth.isFinite() || maxIntrinsicWidth > layoutWidth) {
-                return false
-            }
-        } else if (result.didOverflowWidth) {
-            if (!maxIntrinsicWidth.isFinite() || maxIntrinsicWidth > layoutWidth) {
-                return false
+            return if (result.layoutInput.text.isEmpty()) {
+                LocalBox(0f, 0f, layoutWidth, layoutHeight)
+            } else {
+                null
             }
         }
+
+        var minLineLeft = Float.POSITIVE_INFINITY
+        var minLineTop = Float.POSITIVE_INFINITY
+        var maxLineRight = Float.NEGATIVE_INFINITY
+        var maxLineBottom = Float.NEGATIVE_INFINITY
         for (line in 0 until result.lineCount) {
             val left = result.getLineLeft(line)
             val top = result.getLineTop(line)
             val right = result.getLineRight(line)
             val bottom = result.getLineBottom(line)
             if (!left.isFinite() || !top.isFinite() || !right.isFinite() || !bottom.isFinite()) {
-                return false
+                return null
             }
-            if (left < 0f || top < 0f || right > layoutWidth || bottom > layoutHeight) {
-                return false
+            minLineLeft = min(minLineLeft, left)
+            minLineTop = min(minLineTop, top)
+            maxLineRight = max(maxLineRight, right)
+            maxLineBottom = max(maxLineBottom, bottom)
+        }
+
+        val maxIntrinsicWidth = try {
+            result.multiParagraph.intrinsics.maxIntrinsicWidth
+        } catch (_: Throwable) {
+            Float.NaN
+        }
+
+        if (!result.layoutInput.softWrap) {
+            if (!maxIntrinsicWidth.isFinite() || maxIntrinsicWidth < 0f) {
+                return null
+            }
+            // ParagraphLayoutCache.slowCreateTextLayoutResultOrNull() ignores softWrap = false and
+            // wraps its synthetic MultiParagraph into parent constraints, so derive the real
+            // unwrapped horizontal extent from maxIntrinsicWidth and the real line vertical extent
+            // from line 0 (for single-line text) or explicit newline count (for multi-line text).
+            val hasExplicitLineBreak = result.layoutInput.text.indexOf('\n') >= 0
+            val line0Top = result.getLineTop(0)
+            val line0Bottom = result.getLineBottom(0)
+            val top: Float
+            val bottom: Float
+            if (result.layoutInput.maxLines == 1 || !hasExplicitLineBreak) {
+                top = min(0f, line0Top)
+                bottom = max(layoutHeight, line0Bottom)
+            } else {
+                val mpHeight = result.multiParagraph.height
+                if (!mpHeight.isFinite()) {
+                    return null
+                }
+                val explicitLines = min(
+                    result.layoutInput.maxLines,
+                    1 + result.layoutInput.text.count { it == '\n' },
+                )
+                val singleLineHeight = max(0f, line0Bottom - line0Top)
+                top = min(0f, minLineTop)
+                bottom = max(layoutHeight, max(maxLineBottom, max(mpHeight, singleLineHeight * explicitLines)))
+            }
+            val contentWidth = max(layoutWidth, max(maxLineRight, maxIntrinsicWidth))
+            val left = if (canHorizontalOverflowExtendLeft(result)) {
+                min(0f, min(minLineLeft, layoutWidth - contentWidth))
+            } else {
+                min(0f, minLineLeft)
+            }
+            val right = max(layoutWidth, max(maxLineRight, contentWidth))
+            return LocalBox(left = left, top = top, right = right, bottom = bottom)
+        }
+
+        val mpHeight = result.multiParagraph.height
+        if (!mpHeight.isFinite()) {
+            return null
+        }
+        var left = min(0f, minLineLeft)
+        val top = min(0f, minLineTop)
+        var right = max(layoutWidth, maxLineRight)
+        if (result.didOverflowWidth) {
+            if (!maxIntrinsicWidth.isFinite() || maxIntrinsicWidth < 0f) {
+                return null
+            }
+            val contentWidth = max(right, maxIntrinsicWidth)
+            right = contentWidth
+            if (canHorizontalOverflowExtendLeft(result)) {
+                left = min(left, layoutWidth - contentWidth)
             }
         }
-        return true
+        val bottom = max(layoutHeight, max(maxLineBottom, mpHeight))
+        return LocalBox(left = left, top = top, right = right, bottom = bottom)
+    }
+
+    private fun canHorizontalOverflowExtendLeft(result: TextLayoutResult): Boolean {
+        val align = result.layoutInput.style.textAlign
+        if (align == TextAlign.Left) {
+            return false
+        }
+        if (align == TextAlign.Right || align == TextAlign.Center) {
+            return true
+        }
+        var hasRtlParagraph = false
+        var hasLtrParagraph = false
+        if (result.layoutInput.text.isNotEmpty()) {
+            for (line in 0 until result.lineCount) {
+                val offset = result.getLineStart(line)
+                val dir = try {
+                    result.getParagraphDirection(offset)
+                } catch (_: Throwable) {
+                    return true
+                }
+                if (dir == ResolvedTextDirection.Rtl) {
+                    hasRtlParagraph = true
+                } else {
+                    hasLtrParagraph = true
+                }
+            }
+        } else if (result.layoutInput.layoutDirection == LayoutDirection.Rtl) {
+            hasRtlParagraph = true
+        } else {
+            hasLtrParagraph = true
+        }
+        return when (align) {
+            TextAlign.End -> hasLtrParagraph
+            else -> hasRtlParagraph
+        }
+    }
+
+    private fun horizontalStripOrClipFallback(
+        coords: LayoutCoordinates?,
+        clipRect: Rect,
+        rootOriginX: Int,
+        rootOriginY: Int,
+        allowHorizontalStrip: Boolean,
+    ): Rect? {
+        if (allowHorizontalStrip && coords != null && isAxisAligned(coords)) {
+            val nodeRect = computeNodeRect(coords, rootOriginX, rootOriginY)
+            if (nodeRect != null) {
+                val strip = Rect(clipRect.left, nodeRect.top, clipRect.right, nodeRect.bottom)
+                return strip.takeIf { it.intersect(clipRect) && !it.isEmpty }
+            }
+        }
+        return Rect(clipRect)
+    }
+
+    private fun isAxisAligned(coords: LayoutCoordinates): Boolean {
+        return try {
+            val origin = coords.localToWindow(Offset.Zero)
+            val unitX = coords.localToWindow(Offset(1f, 0f))
+            val unitY = coords.localToWindow(Offset(0f, 1f))
+            origin.x.isFinite() && origin.y.isFinite() &&
+                unitX.x.isFinite() && unitX.y.isFinite() &&
+                unitY.x.isFinite() && unitY.y.isFinite() &&
+                kotlin.math.abs(unitX.y - origin.y) < 1e-3f &&
+                kotlin.math.abs(unitY.x - origin.x) < 1e-3f
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     private fun collectActiveShadows(result: TextLayoutResult): List<Shadow> {
@@ -683,6 +824,7 @@ internal object ComposeMaskCollector {
         val hasTextModifier: Boolean = false,
         val hasVisibleTextOverflow: Boolean = false,
         val hasTextPaintOutset: Boolean = false,
+        val isSingleLineHorizontalOverflow: Boolean = false,
     )
 
     private fun inspectModifiers(node: Any, layoutInfo: LayoutInfo?): ModifierMaskFlags {
@@ -696,6 +838,7 @@ internal object ComposeMaskCollector {
         var hasTextModifier = false
         var hasVisibleTextOverflow = false
         var hasTextPaintOutset = false
+        var allVisibleOverflowSingleLineHorizontal = true
         for (info in modifiers) {
             if (info == null) {
                 continue
@@ -718,13 +861,13 @@ internal object ComposeMaskCollector {
                 hasTextModifier = true
                 if (isTextModifierOverflowVisible(modifier)) {
                     hasVisibleTextOverflow = true
+                    if (!isTextModifierSingleLineHorizontalOverflow(modifier)) {
+                        allVisibleOverflowSingleLineHorizontal = false
+                    }
                 }
                 if (hasTextModifierPaintOutsetOrUnreadable(modifier, isAnnotated = isAnnotatedText)) {
                     hasTextPaintOutset = true
                 }
-            }
-            if (hasImagePainter && hasTextModifier && hasVisibleTextOverflow && hasTextPaintOutset) {
-                break
             }
         }
         return ModifierMaskFlags(
@@ -732,7 +875,28 @@ internal object ComposeMaskCollector {
             hasTextModifier = hasTextModifier,
             hasVisibleTextOverflow = hasVisibleTextOverflow,
             hasTextPaintOutset = hasTextPaintOutset,
+            isSingleLineHorizontalOverflow = hasVisibleTextOverflow && allVisibleOverflowSingleLineHorizontal,
         )
+    }
+
+    internal fun isTextModifierSingleLineHorizontalOverflow(modifier: Any): Boolean {
+        return try {
+            val softWrapField = findField(modifier.javaClass, "softWrap") ?: return false
+            val softWrap = softWrapField.get(modifier) as? Boolean ?: return false
+            if (softWrap) {
+                return false
+            }
+            val maxLinesField = findField(modifier.javaClass, "maxLines")
+            val maxLines = maxLinesField?.get(modifier) as? Int
+            if (maxLines == 1) {
+                return true
+            }
+            val textField = findField(modifier.javaClass, "text") ?: return false
+            val text = textField.get(modifier) as? CharSequence ?: return false
+            text.indexOf('\n') < 0
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     internal fun isTextModifierOverflowVisible(modifier: Any): Boolean {

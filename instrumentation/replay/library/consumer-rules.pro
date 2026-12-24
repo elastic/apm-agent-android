@@ -29,15 +29,22 @@
 -keepnames class **SelectableTextAnnotatedStringElement
 -keepclassmembers class **TextStringSimpleElement {
     int overflow;
+    boolean softWrap;
+    int maxLines;
+    java.lang.String text;
     androidx.compose.ui.text.TextStyle style;
 }
 -keepclassmembers class **TextAnnotatedStringElement {
     int overflow;
+    boolean softWrap;
+    int maxLines;
     androidx.compose.ui.text.TextStyle style;
     androidx.compose.ui.text.AnnotatedString text;
 }
 -keepclassmembers class **SelectableTextAnnotatedStringElement {
     int overflow;
+    boolean softWrap;
+    int maxLines;
     androidx.compose.ui.text.TextStyle style;
     androidx.compose.ui.text.AnnotatedString text;
 }

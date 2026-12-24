@@ -842,6 +842,9 @@ class ViewMaskCollectorTest {
     private class FakeTextStringSimpleElement(
         @Suppress("unused") val overflow: Int = 1,
         @Suppress("unused") val style: TextStyle = TextStyle.Default,
+        @Suppress("unused") val softWrap: Boolean = true,
+        @Suppress("unused") val maxLines: Int = Int.MAX_VALUE,
+        @Suppress("unused") val text: String = "secret",
     )
 
     private class FakeTextAnnotatedStringElement(
@@ -1180,12 +1183,79 @@ class ViewMaskCollectorTest {
             out = out,
         )
         assertThat(out).hasSize(2)
-        // Visible-overflow text whose painted extent cannot be proven to fit fails closed to clipRect.
-        assertThat(out[0]).isEqualTo(Rect(0, 0, 400, 300))
+        // Visible-overflow text expands horizontally to cover its full single-line intrinsic width
+        // without blacking out the entire Compose surface vertically.
+        assertThat(out[0].left).isEqualTo(10)
+        assertThat(out[0].top).isEqualTo(10)
+        assertThat(out[0].bottom).isEqualTo(40)
+        assertThat(out[0].right).isGreaterThan(200)
+        assertThat(out[0]).isNotEqualTo(Rect(0, 0, 400, 300))
         // Clipped text mask must stay tight to its 40px layout bounds (10..50).
         assertThat(out[1]).isEqualTo(Rect(10, 80, 50, 110))
 
-        // When GetTextLayoutResult is unavailable on a TextOverflow.Visible modifier, fail closed to Compose surface.
+        // Without GetTextLayoutResult, single-line softWrap=false TextOverflow.Visible bounds to its
+        // horizontal row strip (and emits nothing when scrolled off-screen), while unreadable/wrapped
+        // visible-overflow without a layout result still fails closed to clipRect.
+        val singleLineNoLayoutNode = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(10f, 10f, 50f, 40f),
+            semantics = SemanticsConfiguration(),
+            modifiers = listOf(
+                FakeModifierInfo(
+                    FakeTextStringSimpleElement(
+                        overflow = 3,
+                        softWrap = false,
+                        maxLines = 1,
+                    ),
+                ),
+            ),
+        )
+        val singleLineOut = mutableListOf<Rect>()
+        ComposeMaskCollector.walkNode(
+            node = FakeComposeNode(
+                bounds = androidx.compose.ui.geometry.Rect(0f, 0f, 400f, 300f),
+                semantics = SemanticsConfiguration(),
+                children = listOf(singleLineNoLayoutNode),
+            ),
+            clipRect = Rect(0, 0, 400, 300),
+            rootOriginX = 0,
+            rootOriginY = 0,
+            config = ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).setMaskAllImages(false).setMaskAllInputs(false).build(),
+            inheritedTag = ViewMaskCollector.TagOverride.NONE,
+            out = singleLineOut,
+        )
+        assertThat(singleLineOut).containsExactly(Rect(0, 10, 400, 40))
+
+        val offScreenSingleLineNode = FakeComposeNode(
+            bounds = androidx.compose.ui.geometry.Rect(10f, -60f, 50f, -30f),
+            semantics = SemanticsConfiguration(),
+            modifiers = listOf(
+                FakeModifierInfo(
+                    FakeTextStringSimpleElement(
+                        overflow = 3,
+                        softWrap = false,
+                        maxLines = 1,
+                    ),
+                ),
+            ),
+        )
+        val offScreenOut = mutableListOf<Rect>()
+        ComposeMaskCollector.walkNode(
+            node = FakeComposeNode(
+                bounds = androidx.compose.ui.geometry.Rect(0f, 0f, 400f, 300f),
+                semantics = SemanticsConfiguration(),
+                children = listOf(offScreenSingleLineNode),
+            ),
+            clipRect = Rect(0, 0, 400, 300),
+            rootOriginX = 0,
+            rootOriginY = 0,
+            config = ReplayConfiguration.builder().setEnabled(true).setMaskAllText(true).setMaskAllImages(false).setMaskAllInputs(false).build(),
+            inheritedTag = ViewMaskCollector.TagOverride.NONE,
+            out = offScreenOut,
+        )
+        assertThat(offScreenOut).isEmpty()
+
+        // Rare fallback: when GetTextLayoutResult is unavailable AND softWrap=true (vertical
+        // overflow cannot be bounded from modifier fields alone), fail closed to clipRect.
         val noLayoutVisibleNode = FakeComposeNode(
             bounds = androidx.compose.ui.geometry.Rect(10f, 10f, 50f, 40f),
             semantics = SemanticsConfiguration(),

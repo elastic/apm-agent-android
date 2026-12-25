@@ -46,8 +46,9 @@ internal class SessionManager private constructor(
     private var session: InnerSession? = null
     @GuardedBy("sessionLock")
     private val pendingNotifications = LinkedList<String?>()
+    @GuardedBy("sessionLock")
+    private var drainingNotifications = false
     private val sessionLock = Any()
-    private val notifyLock = Any()
     private val inlineListeners = CopyOnWriteArrayList<Listener>()
     private val listeners = CopyOnWriteArrayList<Listener>()
 
@@ -169,16 +170,33 @@ internal class SessionManager private constructor(
     }
 
     private fun drainSessionChangeNotifications() {
-        synchronized(notifyLock) {
+        var nextSessionId: String? = null
+        synchronized(sessionLock) {
+            if (drainingNotifications || pendingNotifications.isEmpty()) {
+                return
+            }
+            drainingNotifications = true
+            nextSessionId = pendingNotifications.removeFirst()
+        }
+        var stillDraining = true
+        try {
             while (true) {
-                val nextSessionId = synchronized(sessionLock) {
-                    if (pendingNotifications.isEmpty()) {
-                        return
-                    }
-                    pendingNotifications.removeFirst()
-                }
                 listeners.forEach {
                     it.onSessionChanged(nextSessionId)
+                }
+                synchronized(sessionLock) {
+                    if (pendingNotifications.isEmpty()) {
+                        drainingNotifications = false
+                        stillDraining = false
+                        return
+                    }
+                    nextSessionId = pendingNotifications.removeFirst()
+                }
+            }
+        } finally {
+            if (stillDraining) {
+                synchronized(sessionLock) {
+                    drainingNotifications = false
                 }
             }
         }

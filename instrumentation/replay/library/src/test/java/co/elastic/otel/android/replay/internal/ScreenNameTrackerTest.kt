@@ -39,6 +39,7 @@ class ScreenNameTrackerTest {
         }
     }
     class CheckoutFragment : Fragment()
+    class CartFragment : Fragment()
 
     @Test
     fun `tracks Activity screen name, foreground transitions, and manual override`() {
@@ -80,13 +81,65 @@ class ScreenNameTrackerTest {
         assertThat(tracker.getScreenName()).isEqualTo("HostFragmentActivity")
 
         val activity = controller.get()
+        val checkout = CheckoutFragment()
         activity.supportFragmentManager.beginTransaction()
-            .add(CheckoutFragment(), "checkout")
+            .add(checkout, "checkout")
             .commitNow()
 
         assertThat(tracker.getScreenName()).isEqualTo("CheckoutFragment")
 
+        // Removing the fragment while the host Activity stays resumed must fall back to the Activity name.
+        activity.supportFragmentManager.beginTransaction()
+            .remove(checkout)
+            .commitNow()
+
+        assertThat(tracker.getScreenName()).isEqualTo("HostFragmentActivity")
+
         controller.pause().stop().destroy()
+        tracker.close()
+    }
+
+    @Test
+    fun `falls back to remaining resumed fragment and does not clobber newly resumed activity`() {
+        val tracker = ScreenNameTracker(application = RuntimeEnvironment.getApplication())
+        tracker.start()
+
+        val hostController = Robolectric.buildActivity(HostFragmentActivity::class.java)
+            .create()
+            .start()
+            .resume()
+        val hostActivity = hostController.get()
+
+        val cart = CartFragment()
+        val checkout = CheckoutFragment()
+        hostActivity.supportFragmentManager.beginTransaction()
+            .add(cart, "cart")
+            .commitNow()
+        assertThat(tracker.getScreenName()).isEqualTo("CartFragment")
+
+        hostActivity.supportFragmentManager.beginTransaction()
+            .add(checkout, "checkout")
+            .commitNow()
+        assertThat(tracker.getScreenName()).isEqualTo("CheckoutFragment")
+
+        // Removing the top fragment restores the earlier resumed fragment.
+        hostActivity.supportFragmentManager.beginTransaction()
+            .remove(checkout)
+            .commitNow()
+        assertThat(tracker.getScreenName()).isEqualTo("CartFragment")
+
+        // Launching a second Activity and pausing the first must keep the second Activity's screen name.
+        val secondController = Robolectric.buildActivity(SecondActivity::class.java)
+            .create()
+            .start()
+            .resume()
+        assertThat(tracker.getScreenName()).isEqualTo("SecondActivity")
+
+        hostController.pause().stop()
+        assertThat(tracker.getScreenName()).isEqualTo("SecondActivity")
+
+        secondController.pause().stop().destroy()
+        hostController.destroy()
         tracker.close()
     }
 

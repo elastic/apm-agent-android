@@ -42,6 +42,7 @@ import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * This class is internal and is hence not for public use. Its APIs are unstable and can change at
@@ -57,11 +58,13 @@ internal class ReplayController(
     private val sinkFactory: ((ReplayConfiguration, ReplayLogEmitter) -> ReplaySink)? = null,
     private val apiLevelProvider: () -> Int = { Build.VERSION.SDK_INT },
     private val isMainThread: () -> Boolean = { Looper.myLooper() == Looper.getMainLooper() },
+    private val sessionRefreshIntervalMs: Long = DEFAULT_SESSION_REFRESH_INTERVAL_MS,
 ) : Closeable {
 
     private val logger = Elog.getLogger()
     private val lock = Any()
     private val closed = AtomicBoolean(false)
+    private val lastSessionRefreshMs = AtomicLong(Long.MIN_VALUE)
 
     private var config: ReplayConfiguration = ReplayConfiguration.disabled()
     private var manuallyPaused: Boolean = false
@@ -216,6 +219,9 @@ internal class ReplayController(
     }
 
     fun resume() {
+        if (synchronized(lock) { manuallyPaused && active && inForeground }) {
+            refreshSessionOutsideLock()
+        }
         synchronized(lock) {
             if (!manuallyPaused) {
                 return
@@ -291,6 +297,7 @@ internal class ReplayController(
     }
 
     internal fun handleFrame(frame: CapturedFrame) {
+        val rotated = refreshSessionIfDueOutsideLock()
         var runInlineSink: ReplaySink? = null
         var shouldRecycle = false
         synchronized(lock) {
@@ -301,7 +308,7 @@ internal class ReplayController(
                 targetSink == null || handler == null
             ) {
                 shouldRecycle = true
-            } else if (Looper.myLooper() == handler.looper) {
+            } else if (!rotated && Looper.myLooper() == handler.looper) {
                 runInlineSink = targetSink
             } else if (!handler.post { targetSink.onFrame(frame) }) {
                 shouldRecycle = true
@@ -358,7 +365,10 @@ internal class ReplayController(
             ?: createDefaultSink(activeConfig, logEmitter, handler)
 
         val watcher = WindowWatcher(
-            onDraw = { frameCapturer?.markDirty() },
+            onDraw = {
+                frameCapturer?.markDirty()
+                scheduleSessionRefreshIfDue()
+            },
             onRootRemoved = { frameCapturer?.markDirty() },
         )
         val tracker = screenNameTracker ?: ScreenNameTracker(
@@ -408,6 +418,7 @@ internal class ReplayController(
             onSessionRotated(rotatedSessionId)
         }
 
+        lastSessionRefreshMs.set(monotonicClockMs())
         beginSessionSegmentLocked(initialSessionId)
         capturer.start(activeConfig)
         if (!sessionSampled || manuallyPaused || !inForeground) {
@@ -460,6 +471,9 @@ internal class ReplayController(
     }
 
     private fun onForegroundChanged(foreground: Boolean) {
+        if (foreground && synchronized(lock) { active && !inForeground }) {
+            refreshSessionOutsideLock()
+        }
         synchronized(lock) {
             if (inForeground == foreground) {
                 return
@@ -658,6 +672,52 @@ internal class ReplayController(
         }
     }
 
+    private fun scheduleSessionRefreshIfDue() {
+        val observer = sessionObserver ?: return
+        if (!claimSessionRefreshWindow()) {
+            return
+        }
+        val handler = synchronized(lock) {
+            if (active && inForeground) workerHandler else null
+        } ?: return
+        handler.post {
+            refreshSessionOutsideLock(observer)
+        }
+    }
+
+    private fun refreshSessionIfDueOutsideLock(): Boolean {
+        val observer = sessionObserver ?: return false
+        if (!claimSessionRefreshWindow()) {
+            return false
+        }
+        return refreshSessionOutsideLock(observer)
+    }
+
+    private fun claimSessionRefreshWindow(): Boolean {
+        val now = monotonicClockMs()
+        val last = lastSessionRefreshMs.get()
+        if (last != Long.MIN_VALUE && now - last < sessionRefreshIntervalMs) {
+            return false
+        }
+        return lastSessionRefreshMs.compareAndSet(last, now)
+    }
+
+    private fun refreshSessionOutsideLock(
+        observer: SessionObserver? = sessionObserver,
+    ): Boolean {
+        if (observer == null || closed.get()) {
+            return false
+        }
+        lastSessionRefreshMs.set(monotonicClockMs())
+        val previousSessionId = synchronized(lock) { currentSessionId }
+        val latestSessionId = observer.getCurrentSessionId()
+        if (latestSessionId != null && latestSessionId != previousSessionId) {
+            onSessionRotated(latestSessionId)
+            return true
+        }
+        return synchronized(lock) { currentSessionId != previousSessionId }
+    }
+
     private fun reconcileSessionRotation(observedSessionId: String?) {
         val latestSessionId = sessionObserver?.getCurrentSessionId()
         if (latestSessionId != null && latestSessionId != observedSessionId) {
@@ -667,5 +727,6 @@ internal class ReplayController(
 
     companion object {
         private const val FLUSH_TIMEOUT_MS = 2_000L
+        internal const val DEFAULT_SESSION_REFRESH_INTERVAL_MS = 60_000L
     }
 }

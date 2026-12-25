@@ -1054,4 +1054,157 @@ class ReplayControllerTest {
         activityController.pause().stop().destroy()
         controller.close()
     }
+
+    @Test
+    fun `foreground entry refreshes expired session before resuming and updates sampling decision`() {
+        val exporter = InMemoryLogRecordExporter.create()
+        val otel = OpenTelemetrySdk.builder()
+            .setLoggerProvider(
+                SdkLoggerProvider.builder()
+                    .addLogRecordProcessor(SimpleLogRecordProcessor.create(exporter))
+                    .build(),
+            )
+            .build()
+
+        // Deterministic session IDs at 0.5 sample rate: low 32-bit hex is sampled, high is unsampled.
+        val sampledId = "00000000-0000-0000-0000-000000000001"
+        val unsampledId = "00000000-0000-0000-0000-0000ffffffff"
+        assertThat(ReplaySampler.shouldSample(sampledId, 0.5)).isTrue()
+        assertThat(ReplaySampler.shouldSample(unsampledId, 0.5)).isFalse()
+
+        var nowMs = 1_000L
+        var currentSession = sampledId
+        var expired = false
+        val sessionListeners = CopyOnWriteArrayList<SessionObserver.SessionRotationListener>()
+        val expiringObserver = object : SessionObserver {
+            override fun getCurrentSessionId(): String? {
+                if (expired && currentSession == sampledId) {
+                    currentSession = unsampledId
+                    sessionListeners.forEach { it.onSessionRotated(unsampledId) }
+                }
+                return currentSession
+            }
+
+            override fun addSessionRotationListener(
+                listener: SessionObserver.SessionRotationListener,
+            ): Closeable {
+                sessionListeners.add(listener)
+                return Closeable { sessionListeners.remove(listener) }
+            }
+        }
+
+        val controller = ReplayController(
+            application = RuntimeEnvironment.getApplication(),
+            openTelemetry = otel,
+            sessionObserver = expiringObserver,
+            monotonicClockMs = { nowMs },
+            sinkFactory = { _, emitter -> FakeReplaySink(emitter) },
+            apiLevelProvider = { 33 },
+        )
+
+        val activityController = org.robolectric.Robolectric.buildActivity(
+            ScreenNameTrackerTest.SampleActivity::class.java,
+        ).setup()
+
+        controller.updateConfiguration(
+            ReplayConfiguration.builder().setEnabled(true).setSampleRate(0.5).build(),
+        )
+        controller.flush()
+        assertThat(controller.isRecording()).isTrue()
+
+        // Move app to background, advance past idle timeout without any other telemetry calling getCurrentSessionId().
+        activityController.pause().stop()
+        assertThat(controller.isRecording()).isFalse()
+        nowMs += 31 * 60_000L
+        expired = true
+
+        // Returning to foreground must refresh the session outside the lock and apply the new (unsampled) policy.
+        activityController.start().resume()
+        controller.flush()
+        assertThat(controller.isRecording()).isFalse()
+
+        val bitmap = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+        controller.handleFrame(CapturedFrame(bitmap, nowMs, 16, 16, "SampleActivity"))
+        controller.flush()
+        assertThat(bitmap.isRecycled).isTrue()
+        assertThat(exporter.finishedLogRecordItems.filter { it.eventName == ReplayLogEmitter.EVENT_REPLAY_EVENT }).isEmpty()
+
+        activityController.pause().stop().destroy()
+        controller.close()
+    }
+
+    @Test
+    fun `active recording refreshes expired session without relying on other instrumentation`() {
+        val exporter = InMemoryLogRecordExporter.create()
+        val otel = OpenTelemetrySdk.builder()
+            .setLoggerProvider(
+                SdkLoggerProvider.builder()
+                    .addLogRecordProcessor(SimpleLogRecordProcessor.create(exporter))
+                    .build(),
+            )
+            .build()
+
+        var nowMs = 1_000L
+        var currentSession = "session-active-1"
+        var expired = false
+        val sessionListeners = CopyOnWriteArrayList<SessionObserver.SessionRotationListener>()
+        val expiringObserver = object : SessionObserver {
+            override fun getCurrentSessionId(): String? {
+                if (expired && currentSession == "session-active-1") {
+                    currentSession = "session-active-2"
+                    sessionListeners.forEach { it.onSessionRotated(currentSession) }
+                }
+                return currentSession
+            }
+
+            override fun addSessionRotationListener(
+                listener: SessionObserver.SessionRotationListener,
+            ): Closeable {
+                sessionListeners.add(listener)
+                return Closeable { sessionListeners.remove(listener) }
+            }
+        }
+
+        val controller = ReplayController(
+            application = RuntimeEnvironment.getApplication(),
+            openTelemetry = otel,
+            sessionObserver = expiringObserver,
+            monotonicClockMs = { nowMs },
+            sinkFactory = { _, emitter -> FakeReplaySink(emitter) },
+            apiLevelProvider = { 33 },
+            sessionRefreshIntervalMs = 5_000L,
+        )
+
+        controller.updateConfiguration(
+            ReplayConfiguration.builder().setEnabled(true).setSampleRate(1.0).build(),
+        )
+        controller.flush()
+
+        val initialSegId = controller.getCurrentSegmentId()
+        assertThat(initialSegId).isNotNull()
+
+        // Advance past sessionRefreshIntervalMs and mark session expired.
+        nowMs += 6_000L
+        expired = true
+        val bitmap = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+        controller.handleFrame(CapturedFrame(bitmap, nowMs, 16, 16, "MainActivity"))
+        controller.flush()
+
+        val rotatedSegId = controller.getCurrentSegmentId()
+        assertThat(rotatedSegId).isNotNull()
+        assertThat(rotatedSegId).isNotEqualTo(initialSegId)
+
+        val sessionIdKey = io.opentelemetry.api.common.AttributeKey.stringKey("session.id")
+        val startSessions = exporter.finishedLogRecordItems
+            .filter { it.eventName == ReplayLogEmitter.EVENT_REPLAY_START }
+            .map { it.attributes.get(sessionIdKey) }
+        assertThat(startSessions).containsExactly("session-active-1", "session-active-2")
+
+        val eventSessions = exporter.finishedLogRecordItems
+            .filter { it.eventName == ReplayLogEmitter.EVENT_REPLAY_EVENT }
+            .map { it.attributes.get(sessionIdKey) }
+        assertThat(eventSessions).containsExactly("session-active-2")
+
+        controller.close()
+    }
 }

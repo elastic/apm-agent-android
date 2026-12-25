@@ -42,11 +42,17 @@ internal class ScreenNameTracker(
     private val onActivityWindowDestroyed: (View?, Window?) -> Unit = { _, _ -> },
 ) : Application.ActivityLifecycleCallbacks, Closeable {
 
+    private data class ResumedFragmentEntry(
+        val fragmentRef: WeakReference<Any>,
+        val screenName: String,
+    )
+
     private val lifecycleLock = Any()
     private val manualOverride = AtomicReference<String?>(null)
     private val currentAutoScreen = AtomicReference<String?>(null)
     private val activeActivityRef = AtomicReference<WeakReference<Activity>?>(null)
     private val startedActivities = WeakHashMap<Activity, Boolean>()
+    private val resumedFragments = WeakHashMap<Activity, MutableList<ResumedFragmentEntry>>()
     private val fragmentCallbacks = WeakHashMap<Activity, Any>()
     private var registered = false
 
@@ -104,8 +110,10 @@ internal class ScreenNameTracker(
             onForegroundChanged(true)
         }
         registerFragmentCallbacksIfAvailable(activity)
-        activeActivityRef.set(WeakReference(activity))
-        currentAutoScreen.set(activity.javaClass.simpleName)
+        synchronized(lifecycleLock) {
+            activeActivityRef.set(WeakReference(activity))
+            recomputeAutoScreenLocked(activity)
+        }
         val window = activity.window
         val decorView = window?.decorView
         if (window != null && decorView != null) {
@@ -132,10 +140,11 @@ internal class ScreenNameTracker(
     override fun onActivityDestroyed(activity: Activity) {
         synchronized(lifecycleLock) {
             startedActivities.remove(activity)
-        }
-        val activeRef = activeActivityRef.get()
-        if (activeRef?.get() === activity) {
-            activeActivityRef.compareAndSet(activeRef, null)
+            resumedFragments.remove(activity)
+            val activeRef = activeActivityRef.get()
+            if (activeRef?.get() === activity) {
+                activeActivityRef.compareAndSet(activeRef, null)
+            }
         }
         unregisterFragmentCallbacksIfAvailable(activity)
         val window = activity.window
@@ -149,6 +158,7 @@ internal class ScreenNameTracker(
         }
         synchronized(lifecycleLock) {
             startedActivities.clear()
+            resumedFragments.clear()
         }
         synchronized(fragmentCallbacks) {
             val entries = fragmentCallbacks.entries.toList()
@@ -171,8 +181,20 @@ internal class ScreenNameTracker(
                     override fun onFragmentResumed(fm: FragmentManager, f: Fragment) {
                         val name = f.javaClass.simpleName
                         if (name.isNotBlank() && !IGNORED_FRAGMENT_NAMES.contains(name)) {
-                            currentAutoScreen.set(name)
+                            onFragmentScreenResumed(activity, f, name)
                         }
+                    }
+
+                    override fun onFragmentPaused(fm: FragmentManager, f: Fragment) {
+                        onFragmentScreenInactive(activity, f)
+                    }
+
+                    override fun onFragmentStopped(fm: FragmentManager, f: Fragment) {
+                        onFragmentScreenInactive(activity, f)
+                    }
+
+                    override fun onFragmentDestroyed(fm: FragmentManager, f: Fragment) {
+                        onFragmentScreenInactive(activity, f)
                     }
                 }
                 activity.supportFragmentManager.registerFragmentLifecycleCallbacks(callback, true)
@@ -183,6 +205,48 @@ internal class ScreenNameTracker(
         } catch (_: Throwable) {
             // AndroidX Fragment is compileOnly and optional at runtime.
         }
+    }
+
+    private fun onFragmentScreenResumed(activity: Activity, fragment: Any, screenName: String) {
+        synchronized(lifecycleLock) {
+            val entries = resumedFragments.getOrPut(activity) { mutableListOf() }
+            entries.removeAll { entry ->
+                val ref = entry.fragmentRef.get()
+                ref == null || ref === fragment
+            }
+            entries.add(ResumedFragmentEntry(WeakReference(fragment), screenName))
+            if (activeActivityRef.get()?.get() === activity) {
+                recomputeAutoScreenLocked(activity)
+            }
+        }
+    }
+
+    private fun onFragmentScreenInactive(activity: Activity, fragment: Any) {
+        synchronized(lifecycleLock) {
+            val entries = resumedFragments[activity] ?: return
+            val removed = entries.removeAll { entry ->
+                val ref = entry.fragmentRef.get()
+                ref == null || ref === fragment
+            }
+            if (entries.isEmpty()) {
+                resumedFragments.remove(activity)
+            }
+            if (removed && activeActivityRef.get()?.get() === activity) {
+                recomputeAutoScreenLocked(activity)
+            }
+        }
+    }
+
+    private fun recomputeAutoScreenLocked(activity: Activity) {
+        val entries = resumedFragments[activity]
+        if (entries != null) {
+            entries.removeAll { it.fragmentRef.get() == null }
+            if (entries.isEmpty()) {
+                resumedFragments.remove(activity)
+            }
+        }
+        val activeFragmentName = resumedFragments[activity]?.lastOrNull()?.screenName
+        currentAutoScreen.set(activeFragmentName ?: activity.javaClass.simpleName)
     }
 
     private fun unregisterFragmentCallbacksIfAvailable(activity: Activity) {

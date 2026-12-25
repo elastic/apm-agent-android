@@ -273,6 +273,161 @@ class SessionObserverAndReplayBypassTest {
     }
 
     @Test
+    fun `session rotation listener runs without holding notification lock during concurrent rotation`() {
+        val idleLimitMs = TimeUnit.MINUTES.toMillis(30)
+        val nowMs = AtomicLong(idleLimitMs)
+        val timeProvider = spyk(SystemTimeProvider())
+        every { timeProvider.getCurrentTimeMillis() }.answers { nowMs.get() }
+
+        val idGenerator = mockk<SessionIdGenerator>()
+        every { idGenerator.generate() }.returnsMany("session-1", "session-2")
+
+        val created = initialize(
+            sessionIdGenerator = idGenerator,
+            systemTimeProvider = timeProvider,
+        )
+        agent = created
+
+        val externalLock = Any()
+        val listenerEntered = CountDownLatch(1)
+        val bothDelivered = CountDownLatch(2)
+        val delivered = CopyOnWriteArrayList<String?>()
+
+        val subscription = created.addSessionRotationListener { rotated ->
+            if (rotated == "session-1") {
+                listenerEntered.countDown()
+            }
+            synchronized(externalLock) {
+                delivered.add(rotated)
+            }
+            bothDelivered.countDown()
+        }
+
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            synchronized(externalLock) {
+                // Thread 1 triggers rotation to session-1 and blocks on externalLock inside the callback.
+                val firstLookup = executor.submit<String?> { created.getCurrentSessionId() }
+                assertThat(listenerEntered.await(2, TimeUnit.SECONDS)).isTrue()
+
+                // While holding externalLock, trigger a second rotation on this thread.
+                // Must NOT deadlock waiting on any notification lock held by Thread 1.
+                nowMs.addAndGet(idleLimitMs + 1_000L)
+                assertThat(created.getCurrentSessionId()).isEqualTo("session-2")
+                assertThat(firstLookup.isDone).isFalse()
+            }
+
+            assertThat(bothDelivered.await(2, TimeUnit.SECONDS)).isTrue()
+            assertThat(delivered).containsExactly("session-1", "session-2")
+        } finally {
+            subscription.close()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `replay export eligibility follows capture session across sampling rotation`() {
+        val idleLimitMs = TimeUnit.MINUTES.toMillis(30)
+        val nowMs = AtomicLong(idleLimitMs)
+        val timeProvider = spyk(SystemTimeProvider())
+        every { timeProvider.getCurrentTimeMillis() }.answers { nowMs.get() }
+
+        val idGenerator = mockk<SessionIdGenerator>()
+        every { idGenerator.generate() }.returnsMany(
+            "session-sampled-A",
+            "session-unsampled-B",
+            "session-sampled-C",
+        )
+
+        var currentSampleRate = 1.0
+        val centralConfig = mockk<co.elastic.otel.android.internal.features.centralconfig.CentralConfiguration>()
+        every { centralConfig.getSessionSampleRate() }.answers { java.util.Optional.of(currentSampleRate) }
+
+        val app = RuntimeEnvironment.getApplication()
+        val serviceManager = ServiceManager.create(app)
+        val features = ManagedElasticOtelAgent.ManagedFeatures.Builder(app)
+            .setSntpClient(DummySntpClient())
+            .setDiskBufferingConfiguration(DiskBufferingConfiguration.disabled())
+            .setSessionIdGenerator(idGenerator)
+            .build(serviceManager, timeProvider)
+
+        val sampleRateManager =
+            co.elastic.otel.android.internal.features.sessionmanager.samplerate.SampleRateManager.create(
+                serviceManager,
+                features.exporterGateManager,
+                centralConfig,
+                1.0,
+                features.sessionManager::peekSessionId,
+            )
+        features.sessionManager.addInlineListener(sampleRateManager)
+        features.conditionalDropManager.dropWhen { signalType ->
+            signalType != co.elastic.otel.android.internal.opentelemetry.SignalType.LOG &&
+                !sampleRateManager.allowSignalExporting()
+        }
+        val sessionIdKey = AttributeKey.stringKey("session.id")
+        features.conditionalDropManager.dropLogRecordWhen { record ->
+            !sampleRateManager.allowSignalExporting(record.attributes.get(sessionIdKey))
+        }
+
+        val created = ManagedElasticOtelAgent.Builder()
+            .setProcessorFactory(SimpleProcessorFactory())
+            .setExporterProvider(inMemoryExporters)
+            .build(serviceManager, features)
+        agent = created
+        sampleRateManager.initialize()
+
+        await.atMost(Duration.ofSeconds(2)).until {
+            created.getExporterGateManager().allGatesAreOpen()
+        }
+
+        // Session A is sampled (1.0).
+        assertThat(created.getCurrentSessionId()).isEqualTo("session-sampled-A")
+        assertThat(sampleRateManager.allowSignalExporting()).isTrue()
+
+        // Rotate to unsampled Session B (0.0); inline listener flips current sampling policy to false.
+        currentSampleRate = 0.0
+        nowMs.addAndGet(idleLimitMs + 1_000L)
+        assertThat(created.getCurrentSessionId()).isEqualTo("session-unsampled-B")
+        assertThat(sampleRateManager.allowSignalExporting()).isFalse()
+
+        val logger = created.getOpenTelemetry().logsBridge.get("test.replay")
+        // Final flushed replay segment from Session A must still export despite Session B being unsampled.
+        logger.logRecordBuilder()
+            .setEventName("elastic.replay.event")
+            .setAttribute(sessionIdKey, "session-sampled-A")
+            .setBody("{\"type\":5,\"from\":\"A\"}")
+            .emit()
+        // Record from unsampled Session B must be dropped.
+        logger.logRecordBuilder()
+            .setEventName("elastic.replay.event")
+            .setAttribute(sessionIdKey, "session-unsampled-B")
+            .setBody("{\"type\":5,\"from\":\"B\"}")
+            .emit()
+
+        // Rotate to sampled Session C (1.0); a late record from unsampled Session B must still be dropped.
+        currentSampleRate = 1.0
+        nowMs.addAndGet(idleLimitMs + 1_000L)
+        assertThat(created.getCurrentSessionId()).isEqualTo("session-sampled-C")
+        assertThat(sampleRateManager.allowSignalExporting()).isTrue()
+
+        logger.logRecordBuilder()
+            .setEventName("elastic.replay.event")
+            .setAttribute(sessionIdKey, "session-unsampled-B")
+            .setBody("{\"type\":5,\"from\":\"B-late\"}")
+            .emit()
+        logger.logRecordBuilder()
+            .setEventName("elastic.replay.event")
+            .setAttribute(sessionIdKey, "session-sampled-C")
+            .setBody("{\"type\":5,\"from\":\"C\"}")
+            .emit()
+
+        val exportedSessionIds = inMemoryExporters.getFinishedLogRecords().map {
+            it.attributes.get(sessionIdKey)
+        }
+        assertThat(exportedSessionIds).containsExactly("session-sampled-A", "session-sampled-C")
+    }
+
+    @Test
     fun `ManagedElasticOtelAgent exposes effective SNTP-adjusted AgentClock`() {
         val created = initialize()
         agent = created

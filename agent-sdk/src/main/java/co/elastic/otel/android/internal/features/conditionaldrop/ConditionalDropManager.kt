@@ -19,6 +19,7 @@
 package co.elastic.otel.android.internal.features.conditionaldrop
 
 import co.elastic.otel.android.internal.opentelemetry.SignalType
+import io.opentelemetry.sdk.logs.data.LogRecordData
 import io.opentelemetry.sdk.logs.export.LogRecordExporter
 import io.opentelemetry.sdk.metrics.export.MetricExporter
 import io.opentelemetry.sdk.trace.export.SpanExporter
@@ -27,7 +28,10 @@ import io.opentelemetry.sdk.trace.export.SpanExporter
  * This class is internal and is hence not for public use. Its APIs are unstable and can change at
  * any time.
  */
-internal class ConditionalDropManager(private var dropCondition: ((SignalType) -> Boolean)? = null) {
+internal class ConditionalDropManager(
+    private var dropCondition: ((SignalType) -> Boolean)? = null,
+    private var logRecordDropCondition: ((LogRecordData) -> Boolean)? = null
+) {
 
     fun dropWhen(condition: (SignalType) -> Boolean) {
         dropCondition = dropCondition?.let {
@@ -37,12 +41,25 @@ internal class ConditionalDropManager(private var dropCondition: ((SignalType) -
         } ?: condition
     }
 
+    fun dropLogRecordWhen(condition: (LogRecordData) -> Boolean) {
+        logRecordDropCondition = logRecordDropCondition?.let {
+            { record ->
+                it(record) || condition(record)
+            }
+        } ?: condition
+    }
+
     fun createConditionalDropSpanExporter(delegate: SpanExporter): SpanExporter {
         return dropCondition?.let { ConditionalDropSpanExporter(delegate, it) } ?: delegate
     }
 
     fun createConditionalDropLogRecordExporter(delegate: LogRecordExporter): LogRecordExporter {
-        return dropCondition?.let { ConditionalDropLogRecordExporter(delegate, it) } ?: delegate
+        val signalDrop = dropCondition
+        val recordDrop = logRecordDropCondition
+        if (signalDrop == null && recordDrop == null) {
+            return delegate
+        }
+        return ConditionalDropLogRecordExporter(delegate, signalDrop, recordDrop)
     }
 
     fun createConditionalDropMetricExporter(delegate: MetricExporter): MetricExporter {

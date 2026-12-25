@@ -66,6 +66,7 @@ internal class FrameCapturer(
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val monotonicClockMs: () -> Long = { SystemClock.elapsedRealtime() },
     private val recordingGenerationProvider: () -> Long = { 0L },
+    private val pixelCopyRequester: ((Window, Bitmap, (Int) -> Unit, Handler) -> Unit)? = null,
 ) : Closeable {
 
     private val logger = Elog.getLogger()
@@ -136,6 +137,8 @@ internal class FrameCapturer(
     }
 
     internal fun isDirty(): Boolean = dirty.get()
+
+    internal fun isCaptureInFlightForTest(): Boolean = inFlightCaptureId.get() != 0L
 
     internal fun getCaptureGeneration(): Long = captureGeneration.get()
 
@@ -369,61 +372,63 @@ internal class FrameCapturer(
         val monotonicTimestampMs = monotonicClockMs()
         val screenName = screenNameProvider()
 
-        try {
-            PixelCopy.request(
-                window,
-                bitmap,
-                { result ->
-                    if (result != PixelCopy.SUCCESS ||
-                        !isCaptureValid(generation) ||
-                        !rootView.isAttachedToWindow ||
-                        rootView.width != sourceWidth ||
-                        rootView.height != sourceHeight ||
-                        isWindowSecure(window)
-                    ) {
-                        bitmap.recycle()
-                        rearmDirtyIfValid(generation)
-                        inFlightCaptureId.compareAndSet(captureId, 0L)
-                        return@request
-                    }
+        val onCopyFinished: (Int) -> Unit = onCopyFinished@{ result ->
+            if (result != PixelCopy.SUCCESS ||
+                !isCaptureValid(generation) ||
+                !rootView.isAttachedToWindow ||
+                rootView.width != sourceWidth ||
+                rootView.height != sourceHeight ||
+                isWindowSecure(window)
+            ) {
+                bitmap.recycle()
+                rearmDirtyIfValid(generation)
+                inFlightCaptureId.compareAndSet(captureId, 0L)
+                return@onCopyFinished
+            }
 
-                    val masksAfter = ViewMaskCollector.collect(rootView, activeConfig)
-                    if (!areMaskSnapshotsConsistent(masksAtCopy, masksAfter)) {
-                        bitmap.recycle()
-                        rearmDirtyIfValid(generation)
-                        inFlightCaptureId.compareAndSet(captureId, 0L)
-                        return@request
-                    }
+            val masksAfter = ViewMaskCollector.collect(rootView, activeConfig)
+            if (!areMaskSnapshotsConsistent(masksAtCopy, masksAfter)) {
+                bitmap.recycle()
+                rearmDirtyIfValid(generation)
+                inFlightCaptureId.compareAndSet(captureId, 0L)
+                return@onCopyFinished
+            }
 
-                    if (!workerHandler.post {
-                            try {
-                                if (!isCaptureValid(generation)) {
-                                    bitmap.recycle()
-                                    return@post
-                                }
-                                BitmapMasker.applyMasks(bitmap, masksAfter, sourceWidth, sourceHeight)
-                                deliverIfChanged(
-                                    bitmap = bitmap,
-                                    timestampMs = timestampMs,
-                                    monotonicTimestampMs = monotonicTimestampMs,
-                                    sourceWidth = sourceWidth,
-                                    sourceHeight = sourceHeight,
-                                    screenName = screenName,
-                                    captureGeneration = recordingGeneration,
-                                    expectedCapturerGeneration = generation,
-                                )
-                            } finally {
-                                inFlightCaptureId.compareAndSet(captureId, 0L)
-                            }
+            if (!workerHandler.post {
+                    try {
+                        if (!isCaptureValid(generation)) {
+                            bitmap.recycle()
+                            return@post
                         }
-                    ) {
-                        bitmap.recycle()
-                        rearmDirtyIfValid(generation)
+                        BitmapMasker.applyMasks(bitmap, masksAfter, sourceWidth, sourceHeight)
+                        deliverIfChanged(
+                            bitmap = bitmap,
+                            timestampMs = timestampMs,
+                            monotonicTimestampMs = monotonicTimestampMs,
+                            sourceWidth = sourceWidth,
+                            sourceHeight = sourceHeight,
+                            screenName = screenName,
+                            captureGeneration = recordingGeneration,
+                            expectedCapturerGeneration = generation,
+                        )
+                    } finally {
                         inFlightCaptureId.compareAndSet(captureId, 0L)
                     }
-                },
-                mainHandler,
-            )
+                }
+            ) {
+                bitmap.recycle()
+                rearmDirtyIfValid(generation)
+                inFlightCaptureId.compareAndSet(captureId, 0L)
+            }
+        }
+
+        try {
+            val requester = pixelCopyRequester
+            if (requester != null) {
+                requester(window, bitmap, onCopyFinished, mainHandler)
+            } else {
+                PixelCopy.request(window, bitmap, onCopyFinished, mainHandler)
+            }
         } catch (t: Throwable) {
             bitmap.recycle()
             rearmDirtyIfValid(generation)

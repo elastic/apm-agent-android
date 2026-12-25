@@ -41,6 +41,7 @@ import co.elastic.otel.android.internal.features.httpinterceptor.HttpSpanExporte
 import co.elastic.otel.android.internal.features.httpinterceptor.HttpSpanNameInterceptor
 import co.elastic.otel.android.internal.features.sessionmanager.SessionManager
 import co.elastic.otel.android.internal.features.sessionmanager.samplerate.SampleRateManager
+import co.elastic.otel.android.internal.opentelemetry.SignalType
 import co.elastic.otel.android.internal.services.ServiceManager
 import co.elastic.otel.android.internal.time.SystemTimeProvider
 import co.elastic.otel.android.internal.time.ntp.SntpClient
@@ -49,6 +50,7 @@ import co.elastic.otel.android.logging.LogLevel
 import co.elastic.otel.android.logging.LoggingPolicy
 import co.elastic.otel.android.processors.ProcessorFactory
 import io.opentelemetry.api.OpenTelemetry
+import io.opentelemetry.api.common.AttributeKey
 import io.opentelemetry.api.common.Attributes
 import io.opentelemetry.sdk.common.CompletableResultCode
 import io.opentelemetry.sdk.logs.LogRecordProcessor
@@ -140,6 +142,9 @@ class ElasticApmAgent internal constructor(
     }
 
     companion object {
+        private val SESSION_ID_ATTRIBUTE_KEY: AttributeKey<String> =
+            AttributeKey.stringKey("session.id")
+
         @JvmStatic
         fun builder(application: Application): Builder {
             return Builder(application)
@@ -406,11 +411,15 @@ class ElasticApmAgent internal constructor(
                 serviceManager,
                 managedFeatures.exporterGateManager,
                 centralConfigurationManager?.getCentralConfiguration(),
-                sessionSampleRate
+                sessionSampleRate,
+                managedFeatures.sessionManager::peekSessionId
             )
             managedFeatures.sessionManager.addInlineListener(manager)
-            managedFeatures.conditionalDropManager.dropWhen {
-                !manager.allowSignalExporting()
+            managedFeatures.conditionalDropManager.dropWhen { signalType ->
+                signalType != SignalType.LOG && !manager.allowSignalExporting()
+            }
+            managedFeatures.conditionalDropManager.dropLogRecordWhen { record ->
+                !manager.allowSignalExporting(record.attributes.get(SESSION_ID_ATTRIBUTE_KEY))
             }
             return manager
         }

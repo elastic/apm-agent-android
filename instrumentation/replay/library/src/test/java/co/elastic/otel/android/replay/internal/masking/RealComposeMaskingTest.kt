@@ -111,9 +111,14 @@ class RealComposeMaskingTest {
     @Test
     fun `visible overflow plain String text in tall fillMaxHeight Box masks overflow tightly without full blackout`() {
         val secret = "OVERFLOW-SECRET 4111-1111-2222-3333 CVV 987"
-        val result = renderAndMaskCompose(widthPx = 600, heightPx = 200) { composer, _ ->
+        val result = renderAndMaskCompose(widthPx = 600, heightPx = 260) { composer, _ ->
             composeBox(modifier = Modifier.fillMaxSize(), composer = composer) { outer, _ ->
-                composeBox(modifier = Modifier.size(70.dp, 200.dp), composer = outer) { inner, _ ->
+                composeBox(
+                    modifier = Modifier
+                        .padding(top = 80.dp)
+                        .size(70.dp, 120.dp),
+                    composer = outer,
+                ) { inner, _ ->
                     composeBasicText(
                         text = secret,
                         modifier = Modifier.fillMaxHeight(),
@@ -130,9 +135,10 @@ class RealComposeMaskingTest {
         }
 
         assertThat(result.paintedPixelsBeforeMask).isGreaterThan(0)
-        assertThat(result.paintedPixelsOutsideBox(Rect(0, 0, 70, 200))).isGreaterThan(0)
+        assertThat(result.paintedPixelsOutsideBox(Rect(0, 80, 70, 200))).isGreaterThan(0)
         assertThat(result.masks).isNotEmpty()
         assertThat(result.masks).doesNotContain(result.composeBounds)
+        assertThat(result.masks.minOf { it.top }).isGreaterThanOrEqualTo(80)
         assertThat(result.leakedPixelsAfterMask).isEqualTo(0)
     }
 
@@ -165,10 +171,10 @@ class RealComposeMaskingTest {
     }
 
     @Test
-    fun `vertical visible overflow text masks all overflowing lines tightly without full blackout`() {
+    fun `vertical visible overflow text masks all overflowing lines via vertical strip without full blackout`() {
         val result = renderAndMaskCompose(widthPx = 400, heightPx = 200) { composer, _ ->
             composeBox(modifier = Modifier.fillMaxSize(), composer = composer) { outer, _ ->
-                composeBox(modifier = Modifier.size(120.dp, 12.dp), composer = outer) { inner, _ ->
+                composeBox(modifier = Modifier.size(200.dp, 12.dp), composer = outer) { inner, _ ->
                     composeBasicText(
                         text = "LINE1\nLINE2\nSECRET_CVV_987",
                         style = TextStyle(
@@ -184,10 +190,10 @@ class RealComposeMaskingTest {
         }
 
         assertThat(result.paintedPixelsBeforeMask).isGreaterThan(0)
-        assertThat(result.paintedPixelsOutsideBox(Rect(0, 0, 120, 12))).isGreaterThan(0)
+        assertThat(result.paintedPixelsOutsideBox(Rect(0, 0, 200, 12))).isGreaterThan(0)
         assertThat(result.masks).isNotEmpty()
         assertThat(result.masks).doesNotContain(result.composeBounds)
-        assertThat(result.masks.maxOf { it.bottom }).isLessThan(150)
+        assertThat(result.masks.maxOf { it.right }).isLessThanOrEqualTo(200)
         assertThat(result.leakedPixelsAfterMask).isEqualTo(0)
     }
 
@@ -968,6 +974,159 @@ class RealComposeMaskingTest {
         assertThat(leakedRed).isEqualTo(0)
         assertThat(result.masks).doesNotContain(result.composeBounds)
         assertThat(maskedBitmap.getPixel(80, 140)).isEqualTo(Color.GREEN)
+    }
+
+    @Test
+    @Config(qualifiers = "420dpi")
+    fun `high-density 420dpi ScrollView ComposeView visible overflow with default fontSize masks entire line without blackout`() {
+        val activity = Robolectric.buildActivity(FragmentActivity::class.java).setup().get()
+        val widthPx = 1080
+        val viewportHeightPx = 1200
+
+        val scrollView = android.widget.ScrollView(activity)
+        val container = android.widget.LinearLayout(activity).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+        }
+
+        val nativeHeader = View(activity).apply {
+            setBackgroundColor(Color.GREEN)
+            ElasticSessionReplay.unmaskView(this)
+        }
+        container.addView(nativeHeader, android.widget.LinearLayout.LayoutParams(widthPx, 160))
+
+        val composeView = ComposeView(activity)
+        val secret = "OVERFLOW-SECRET 4111-1111-2222-3333 CVV 987"
+        setComposeContent(composeView) { composer, _ ->
+            composeBox(modifier = Modifier.fillMaxSize(), composer = composer) { outer, _ ->
+                composeBox(
+                    modifier = Modifier
+                        .padding(start = 16.dp, top = 16.dp)
+                        .width(70.dp),
+                    composer = outer,
+                ) { inner, _ ->
+                    // Deliberately omit fontSize (TextUnit.Unspecified) to match Text(...) default style,
+                    // where Compose's ParagraphLayoutCache.slowCreateTextLayoutResultOrNull skips resolveDefaults.
+                    composeBasicText(
+                        text = secret,
+                        style = TextStyle(color = androidx.compose.ui.graphics.Color.Red),
+                        overflow = TextOverflow.Visible,
+                        softWrap = false,
+                        composer = inner,
+                    )
+                }
+                composeBox(
+                    modifier = Modifier
+                        .padding(start = 16.dp, top = 96.dp)
+                        .size(220.dp, 36.dp)
+                        .testTag(ElasticSessionReplay.UNMASK_VIEW_TAG)
+                        .drawBehind {
+                            drawRect(androidx.compose.ui.graphics.Color.Blue)
+                        },
+                    composer = outer,
+                ) { _, _ -> }
+            }
+        }
+        container.addView(composeView, android.widget.LinearLayout.LayoutParams(widthPx, 500))
+
+        val nativeFooter = View(activity).apply {
+            setBackgroundColor(Color.CYAN)
+            ElasticSessionReplay.unmaskView(this)
+        }
+        container.addView(nativeFooter, android.widget.LinearLayout.LayoutParams(widthPx, 1200))
+
+        scrollView.addView(
+            container,
+            ViewGroup.LayoutParams(widthPx, ViewGroup.LayoutParams.WRAP_CONTENT),
+        )
+        activity.setContentView(scrollView, ViewGroup.LayoutParams(widthPx, viewportHeightPx))
+        scrollView.measure(
+            View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(viewportHeightPx, View.MeasureSpec.EXACTLY),
+        )
+        scrollView.layout(0, 0, widthPx, viewportHeightPx)
+        Shadows.shadowOf(activity.mainLooper).idle()
+
+        val config = ReplayConfiguration.builder().build()
+        val maskPaint = Paint().apply {
+            color = Color.BLACK
+            style = Paint.Style.FILL
+        }
+
+        val bitmap = Bitmap.createBitmap(widthPx, viewportHeightPx, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(Color.WHITE)
+        scrollView.draw(canvas)
+
+        // Confirm overflowing red glyph pixels exist far past 70.dp (~184px) + 16.dp (~42px) = 226px.
+        var redFarRight = 0
+        for (y in 160 until 320) {
+            for (x in 450 until widthPx) {
+                val px = bitmap.getPixel(x, y)
+                if (Color.red(px) > 150 && Color.green(px) < 100 && Color.blue(px) < 100) {
+                    redFarRight++
+                }
+            }
+        }
+        assertThat(redFarRight).isGreaterThan(0)
+
+        val masks = ViewMaskCollector.collect(scrollView, config)
+        assertThat(masks).isNotEmpty()
+        assertThat(masks).noneMatch { it.height() >= 200 }
+        for (rect in masks) {
+            canvas.drawRect(rect, maskPaint)
+        }
+
+        var leakedRed = 0
+        for (y in 0 until viewportHeightPx) {
+            for (x in 0 until widthPx) {
+                val px = bitmap.getPixel(x, y)
+                if (Color.red(px) > 150 && Color.green(px) < 100 && Color.blue(px) < 100) {
+                    leakedRed++
+                }
+            }
+        }
+        assertThat(leakedRed)
+            .describedAs("Masks=%s must cover full overflowing line at 420dpi with default fontSize", masks)
+            .isEqualTo(0)
+        // Native header (green), unmasked Compose sibling (blue), and native footer (cyan) stay untouched.
+        assertThat(bitmap.getPixel(100, 80)).isEqualTo(Color.GREEN)
+        assertThat(bitmap.getPixel(100, 460)).isEqualTo(Color.BLUE)
+        assertThat(bitmap.getPixel(100, 760)).isEqualTo(Color.CYAN)
+
+        // Scrolled completely off-screen: emits zero masks and leaves siblings visible.
+        scrollView.scrollTo(0, 320)
+        Shadows.shadowOf(activity.mainLooper).idle()
+        assertThat(ViewMaskCollector.collect(scrollView, config)).isEmpty()
+    }
+
+    @Test
+    @Config(qualifiers = "420dpi")
+    fun `high-density 420dpi vertical visible overflow with default fontSize masks all lines via vertical strip`() {
+        val result = renderAndMaskCompose(widthPx = 900, heightPx = 500) { composer, _ ->
+            composeBox(modifier = Modifier.fillMaxSize(), composer = composer) { outer, _ ->
+                composeBox(
+                    modifier = Modifier
+                        .padding(start = 16.dp, top = 16.dp)
+                        .size(200.dp, 12.dp),
+                    composer = outer,
+                ) { inner, _ ->
+                    // Omit fontSize so ParagraphLayoutCache.slowCreateTextLayoutResultOrNull under-measures height.
+                    composeBasicText(
+                        text = "LINE1\nLINE2\nSECRET_CVV_987",
+                        style = TextStyle(color = androidx.compose.ui.graphics.Color.Red),
+                        overflow = TextOverflow.Visible,
+                        softWrap = true,
+                        composer = inner,
+                    )
+                }
+            }
+        }
+
+        assertThat(result.paintedPixelsBeforeMask).isGreaterThan(0)
+        assertThat(result.masks).isNotEmpty()
+        assertThat(result.masks).doesNotContain(result.composeBounds)
+        assertThat(result.masks.maxOf { it.right }).isLessThan(700)
+        assertThat(result.leakedPixelsAfterMask).isEqualTo(0)
     }
 
     private data class ComposeMaskRenderResult(

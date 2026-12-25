@@ -313,21 +313,16 @@ internal object ComposeMaskCollector {
         )
     }
 
-    internal data class LocalBox(
-        val left: Float,
-        val top: Float,
-        val right: Float,
-        val bottom: Float,
-    )
-
     /**
      * Expands a masked Compose text node's rectangle when painted glyphs, strokes, or shadows can
      * extend outside [LayoutCoordinates.boundsInWindow].
      *
-     * For [TextOverflow.Visible], bounds the mask to the text's laid-out paint box (or, for
-     * unwrapped single-line text without a [TextLayoutResult], to that line's horizontal strip
-     * within [clipRect]) and intersects with [clipRect] so scrolled-off rows never black out the
-     * viewport. Falls back to [clipRect] only when bounded extents cannot be established.
+     * For [TextOverflow.Visible], derives a bounded strip from the node's own layout bounds rather
+     * than [TextLayoutResult.multiParagraph] metrics (because Compose's
+     * `ParagraphLayoutCache.slowCreateTextLayoutResultOrNull` omits `resolveDefaults` and ignores
+     * `softWrap = false`, which under-measures default-fontSize text on high-density displays).
+     * Intersecting the strip with [clipRect] ensures scrolled-off rows emit zero masks while
+     * covering any overflowing glyphs regardless of font metrics or density.
      */
     private fun expandForTextPaintBounds(
         baseRect: Rect?,
@@ -393,23 +388,6 @@ internal object ComposeMaskCollector {
                     return Rect(clipRect)
                 }
 
-                val contentBox = if (isVisibleOverflow) {
-                    computeVisibleOverflowLocalBounds(result)
-                        ?: return horizontalStripOrClipFallback(
-                            coords = coords,
-                            clipRect = clipRect,
-                            rootOriginX = rootOriginX,
-                            rootOriginY = rootOriginY,
-                            allowHorizontalStrip = !result.layoutInput.softWrap &&
-                                activeShadows.isEmpty() &&
-                                activeStrokes.isEmpty() &&
-                                (result.layoutInput.maxLines == 1 ||
-                                    result.layoutInput.text.indexOf('\n') < 0),
-                        )
-                } else {
-                    LocalBox(0f, 0f, layoutWidth, layoutHeight)
-                }
-
                 var maxStrokePad = 0f
                 for (stroke in activeStrokes) {
                     val pad = computeStrokeOutset(stroke)
@@ -418,10 +396,10 @@ internal object ComposeMaskCollector {
                     }
                     maxStrokePad = max(maxStrokePad, pad)
                 }
-                val baseLeft = contentBox.left - maxStrokePad
-                val baseTop = contentBox.top - maxStrokePad
-                val baseRight = contentBox.right + maxStrokePad
-                val baseBottom = contentBox.bottom + maxStrokePad
+                val baseLeft = -maxStrokePad
+                val baseTop = -maxStrokePad
+                val baseRight = layoutWidth + maxStrokePad
+                val baseBottom = layoutHeight + maxStrokePad
                 var minLeft = baseLeft
                 var minTop = baseTop
                 var maxRight = baseRight
@@ -444,6 +422,38 @@ internal object ComposeMaskCollector {
                     !maxRight.isFinite() || !maxBottom.isFinite()
                 ) {
                     return Rect(clipRect)
+                }
+
+                val padLeft = max(0f, -minLeft)
+                val padTop = max(0f, -minTop)
+                val padRight = max(0f, maxRight - layoutWidth)
+                val padBottom = max(0f, maxBottom - layoutHeight)
+
+                if (isVisibleOverflow) {
+                    val overflow = classifyVisibleOverflow(result)
+                    if (overflow.canOverflowHorizontally || overflow.canOverflowVertically) {
+                        val stripRect = buildVisibleOverflowStrip(
+                            coords = coords,
+                            clipRect = clipRect,
+                            rootOriginX = rootOriginX,
+                            rootOriginY = rootOriginY,
+                            canOverflowHorizontally = overflow.canOverflowHorizontally,
+                            canOverflowVertically = overflow.canOverflowVertically,
+                            canExtendLeft = overflow.canExtendLeft,
+                            localPadLeft = padLeft,
+                            localPadTop = padTop,
+                            localPadRight = padRight,
+                            localPadBottom = padBottom,
+                        )
+                        if (stripRect != null && !stripRect.isEmpty) {
+                            if (expanded == null) {
+                                expanded = stripRect
+                            } else {
+                                expanded.union(stripRect)
+                            }
+                        }
+                        continue
+                    }
                 }
 
                 if (minLeft < 0f || minTop < 0f || maxRight > layoutWidth || maxBottom > layoutHeight) {
@@ -488,104 +498,85 @@ internal object ComposeMaskCollector {
         return baseRect
     }
 
-    internal fun computeVisibleOverflowLocalBounds(result: TextLayoutResult): LocalBox? {
-        val layoutWidth = result.size.width.toFloat()
-        val layoutHeight = result.size.height.toFloat()
-        if (!layoutWidth.isFinite() || !layoutHeight.isFinite() ||
-            layoutWidth < 0f || layoutHeight < 0f
-        ) {
-            return null
-        }
-        if (result.lineCount == 0) {
-            return if (result.layoutInput.text.isEmpty()) {
-                LocalBox(0f, 0f, layoutWidth, layoutHeight)
-            } else {
-                null
-            }
+    private data class VisibleOverflowAxes(
+        val canOverflowHorizontally: Boolean,
+        val canOverflowVertically: Boolean,
+        val canExtendLeft: Boolean,
+    )
+
+    private fun classifyVisibleOverflow(result: TextLayoutResult): VisibleOverflowAxes {
+        val input = result.layoutInput
+        val constraints = input.constraints
+        val text = input.text
+        val hasNewline = text.indexOf('\n') >= 0
+        val explicitLineCount = if (hasNewline) 1 + text.count { it == '\n' } else 1
+
+        // Use only real laid-out size vs constraints (preserved accurately by ParagraphLayoutCache)
+        // and never result.didOverflowWidth / result.didOverflowHeight, because
+        // slowCreateTextLayoutResultOrNull builds a synthetic MultiParagraph at maxWidth without
+        // resolveDefaults or softWrap = false (causing bogus overflow flags on both axes).
+        val hitMaxWidth = constraints.hasBoundedWidth && result.size.width >= constraints.maxWidth
+        val hitMaxHeight = constraints.hasBoundedHeight && result.size.height >= constraints.maxHeight
+
+        val canOverflowHorizontally = !input.softWrap && hitMaxWidth
+        val canOverflowVertically = if (input.softWrap) {
+            hitMaxHeight ||
+                (input.maxLines < Int.MAX_VALUE && (hitMaxWidth || explicitLineCount > input.maxLines))
+        } else {
+            hitMaxHeight || explicitLineCount > input.maxLines
         }
 
-        var minLineLeft = Float.POSITIVE_INFINITY
-        var minLineTop = Float.POSITIVE_INFINITY
-        var maxLineRight = Float.NEGATIVE_INFINITY
-        var maxLineBottom = Float.NEGATIVE_INFINITY
-        for (line in 0 until result.lineCount) {
-            val left = result.getLineLeft(line)
-            val top = result.getLineTop(line)
-            val right = result.getLineRight(line)
-            val bottom = result.getLineBottom(line)
-            if (!left.isFinite() || !top.isFinite() || !right.isFinite() || !bottom.isFinite()) {
-                return null
-            }
-            minLineLeft = min(minLineLeft, left)
-            minLineTop = min(minLineTop, top)
-            maxLineRight = max(maxLineRight, right)
-            maxLineBottom = max(maxLineBottom, bottom)
+        return VisibleOverflowAxes(
+            canOverflowHorizontally = canOverflowHorizontally,
+            canOverflowVertically = canOverflowVertically,
+            canExtendLeft = canOverflowHorizontally && canHorizontalOverflowExtendLeft(result),
+        )
+    }
+
+    private fun buildVisibleOverflowStrip(
+        coords: LayoutCoordinates,
+        clipRect: Rect,
+        rootOriginX: Int,
+        rootOriginY: Int,
+        canOverflowHorizontally: Boolean,
+        canOverflowVertically: Boolean,
+        canExtendLeft: Boolean,
+        localPadLeft: Float,
+        localPadTop: Float,
+        localPadRight: Float,
+        localPadBottom: Float,
+    ): Rect? {
+        val transform = axisAlignedScale(coords) ?: return Rect(clipRect)
+        val nodeRect = computeNodeRect(coords, rootOriginX, rootOriginY) ?: return Rect(clipRect)
+
+        val padLeft = (if (transform.flippedX) localPadRight else localPadLeft) * transform.scaleX
+        val padRight = (if (transform.flippedX) localPadLeft else localPadRight) * transform.scaleX
+        val padTop = (if (transform.flippedY) localPadBottom else localPadTop) * transform.scaleY
+        val padBottom = (if (transform.flippedY) localPadTop else localPadBottom) * transform.scaleY
+
+        val left = if (canOverflowHorizontally && (canExtendLeft || transform.flippedX)) {
+            clipRect.left
+        } else {
+            floor(nodeRect.left - padLeft).toInt()
+        }
+        val right = if (canOverflowHorizontally) {
+            clipRect.right
+        } else {
+            ceil(nodeRect.right + padRight).toInt()
+        }
+        val top = if (canOverflowVertically && transform.flippedY) {
+            clipRect.top
+        } else {
+            floor(nodeRect.top - padTop).toInt()
+        }
+        val bottom = if (canOverflowVertically && !transform.flippedY) {
+            clipRect.bottom
+        } else {
+            ceil(nodeRect.bottom + padBottom).toInt()
         }
 
-        val maxIntrinsicWidth = try {
-            result.multiParagraph.intrinsics.maxIntrinsicWidth
-        } catch (_: Throwable) {
-            Float.NaN
-        }
-
-        if (!result.layoutInput.softWrap) {
-            if (!maxIntrinsicWidth.isFinite() || maxIntrinsicWidth < 0f) {
-                return null
-            }
-            // ParagraphLayoutCache.slowCreateTextLayoutResultOrNull() ignores softWrap = false and
-            // wraps its synthetic MultiParagraph into parent constraints, so derive the real
-            // unwrapped horizontal extent from maxIntrinsicWidth and the real line vertical extent
-            // from line 0 (for single-line text) or explicit newline count (for multi-line text).
-            val hasExplicitLineBreak = result.layoutInput.text.indexOf('\n') >= 0
-            val line0Top = result.getLineTop(0)
-            val line0Bottom = result.getLineBottom(0)
-            val top: Float
-            val bottom: Float
-            if (result.layoutInput.maxLines == 1 || !hasExplicitLineBreak) {
-                top = min(0f, line0Top)
-                bottom = max(layoutHeight, line0Bottom)
-            } else {
-                val mpHeight = result.multiParagraph.height
-                if (!mpHeight.isFinite()) {
-                    return null
-                }
-                val explicitLines = min(
-                    result.layoutInput.maxLines,
-                    1 + result.layoutInput.text.count { it == '\n' },
-                )
-                val singleLineHeight = max(0f, line0Bottom - line0Top)
-                top = min(0f, minLineTop)
-                bottom = max(layoutHeight, max(maxLineBottom, max(mpHeight, singleLineHeight * explicitLines)))
-            }
-            val contentWidth = max(layoutWidth, max(maxLineRight, maxIntrinsicWidth))
-            val left = if (canHorizontalOverflowExtendLeft(result)) {
-                min(0f, min(minLineLeft, layoutWidth - contentWidth))
-            } else {
-                min(0f, minLineLeft)
-            }
-            val right = max(layoutWidth, max(maxLineRight, contentWidth))
-            return LocalBox(left = left, top = top, right = right, bottom = bottom)
-        }
-
-        val mpHeight = result.multiParagraph.height
-        if (!mpHeight.isFinite()) {
-            return null
-        }
-        var left = min(0f, minLineLeft)
-        val top = min(0f, minLineTop)
-        var right = max(layoutWidth, maxLineRight)
-        if (result.didOverflowWidth) {
-            if (!maxIntrinsicWidth.isFinite() || maxIntrinsicWidth < 0f) {
-                return null
-            }
-            val contentWidth = max(right, maxIntrinsicWidth)
-            right = contentWidth
-            if (canHorizontalOverflowExtendLeft(result)) {
-                left = min(left, layoutWidth - contentWidth)
-            }
-        }
-        val bottom = max(layoutHeight, max(maxLineBottom, mpHeight))
-        return LocalBox(left = left, top = top, right = right, bottom = bottom)
+        val strip = Rect(left, top, right, bottom)
+        return strip.takeIf { it.intersect(clipRect) && !it.isEmpty }
     }
 
     private fun canHorizontalOverflowExtendLeft(result: TextLayoutResult): Boolean {
@@ -630,7 +621,7 @@ internal object ComposeMaskCollector {
         rootOriginY: Int,
         allowHorizontalStrip: Boolean,
     ): Rect? {
-        if (allowHorizontalStrip && coords != null && isAxisAligned(coords)) {
+        if (allowHorizontalStrip && coords != null && axisAlignedScale(coords) != null) {
             val nodeRect = computeNodeRect(coords, rootOriginX, rootOriginY)
             if (nodeRect != null) {
                 val strip = Rect(clipRect.left, nodeRect.top, clipRect.right, nodeRect.bottom)
@@ -640,18 +631,44 @@ internal object ComposeMaskCollector {
         return Rect(clipRect)
     }
 
-    private fun isAxisAligned(coords: LayoutCoordinates): Boolean {
+    private data class AxisAlignedTransform(
+        val scaleX: Float,
+        val scaleY: Float,
+        val flippedX: Boolean,
+        val flippedY: Boolean,
+    )
+
+    private fun axisAlignedScale(coords: LayoutCoordinates): AxisAlignedTransform? {
         return try {
             val origin = coords.localToWindow(Offset.Zero)
             val unitX = coords.localToWindow(Offset(1f, 0f))
             val unitY = coords.localToWindow(Offset(0f, 1f))
-            origin.x.isFinite() && origin.y.isFinite() &&
-                unitX.x.isFinite() && unitX.y.isFinite() &&
-                unitY.x.isFinite() && unitY.y.isFinite() &&
-                kotlin.math.abs(unitX.y - origin.y) < 1e-3f &&
-                kotlin.math.abs(unitY.x - origin.x) < 1e-3f
+            if (!origin.x.isFinite() || !origin.y.isFinite() ||
+                !unitX.x.isFinite() || !unitX.y.isFinite() ||
+                !unitY.x.isFinite() || !unitY.y.isFinite()
+            ) {
+                return null
+            }
+            if (kotlin.math.abs(unitX.y - origin.y) >= 1e-3f ||
+                kotlin.math.abs(unitY.x - origin.x) >= 1e-3f
+            ) {
+                return null
+            }
+            val dx = unitX.x - origin.x
+            val dy = unitY.y - origin.y
+            val scaleX = kotlin.math.abs(dx)
+            val scaleY = kotlin.math.abs(dy)
+            if (!scaleX.isFinite() || !scaleY.isFinite()) {
+                return null
+            }
+            AxisAlignedTransform(
+                scaleX = scaleX,
+                scaleY = scaleY,
+                flippedX = dx < 0f,
+                flippedY = dy < 0f,
+            )
         } catch (_: Throwable) {
-            false
+            null
         }
     }
 

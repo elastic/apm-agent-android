@@ -1129,7 +1129,7 @@ class ViewMaskCollectorTest {
                 density = density,
                 layoutDirection = LayoutDirection.Ltr,
                 fontFamilyResolver = fontFamilyResolver,
-                constraints = Constraints.fixed(40, 30),
+                constraints = Constraints(maxWidth = 40),
             ),
             multiParagraph = multiParagraph,
             size = narrowBoxSize,

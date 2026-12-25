@@ -26,11 +26,32 @@ import java.io.Closeable
  */
 interface SessionObserver {
 
+    data class SessionSnapshot(
+        val sessionId: String?,
+        val revision: Long = UNVERSIONED_REVISION,
+    )
+
     fun getCurrentSessionId(): String?
+
+    fun getCurrentSessionSnapshot(): SessionSnapshot =
+        SessionSnapshot(getCurrentSessionId(), UNVERSIONED_REVISION)
 
     fun addSessionRotationListener(listener: SessionRotationListener): Closeable
 
+    fun addSessionSnapshotRotationListener(listener: SessionSnapshotRotationListener): Closeable =
+        addSessionRotationListener { sessionId ->
+            listener.onSessionRotated(SessionSnapshot(sessionId, UNVERSIONED_REVISION))
+        }
+
     fun interface SessionRotationListener {
         fun onSessionRotated(newSessionId: String?)
+    }
+
+    fun interface SessionSnapshotRotationListener {
+        fun onSessionRotated(snapshot: SessionSnapshot)
+    }
+
+    companion object {
+        const val UNVERSIONED_REVISION: Long = -1L
     }
 }

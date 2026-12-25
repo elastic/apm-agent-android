@@ -73,6 +73,7 @@ internal class ReplayController(
     private var recordingGeneration: Long = 1L
 
     private var currentSessionId: String? = null
+    private var currentSessionRevision: Long = SessionObserver.UNVERSIONED_REVISION
     private var currentSegmentId: String? = null
     private var sessionSampled: Boolean = false
 
@@ -87,7 +88,7 @@ internal class ReplayController(
 
     private var inFlightTeardown: TeardownHandle? = null
     private var pendingStartAfterTeardown: Boolean = false
-    private var pendingObservedSessionId: String? = null
+    private var pendingObservedSession: SessionObserver.SessionSnapshot? = null
     private var lastAppliedConfigVersion: Long = 0L
 
     fun updateConfiguration(newConfig: ReplayConfiguration, version: Long = 0L) {
@@ -95,8 +96,8 @@ internal class ReplayController(
             return
         }
         // Query sessionObserver outside controller lock to prevent lock-order inversion with SessionManager.
-        val observedSessionId = if (newConfig.enabled && isApiSupported()) {
-            sessionObserver?.getCurrentSessionId()
+        val observedSession = if (newConfig.enabled && isApiSupported()) {
+            sessionObserver?.getCurrentSessionSnapshot()
         } else {
             null
         }
@@ -124,13 +125,13 @@ internal class ReplayController(
             val currentInFlight = inFlightTeardown
             if (currentInFlight != null) {
                 pendingStartAfterTeardown = newConfig.enabled && isApiSupported()
-                pendingObservedSessionId = observedSessionId
+                pendingObservedSession = pickNewerSnapshot(pendingObservedSession, observedSession)
                 existingTeardownToAwait = currentInFlight
             } else if (!newConfig.enabled) {
                 if (active) {
                     newTeardown = teardownLocked(
                         startAfterTeardown = false,
-                        observedSessionId = null,
+                        observedSession = null,
                     )
                 }
             } else if (!isApiSupported()) {
@@ -141,16 +142,16 @@ internal class ReplayController(
                 if (active) {
                     newTeardown = teardownLocked(
                         startAfterTeardown = false,
-                        observedSessionId = null,
+                        observedSession = null,
                     )
                 }
             } else if (!active) {
-                startLocked(newConfig, observedSessionId)
+                startLocked(newConfig, observedSession)
                 startedNow = true
             } else if (sinkConfigChanged) {
                 newTeardown = teardownLocked(
                     startAfterTeardown = true,
-                    observedSessionId = observedSessionId,
+                    observedSession = observedSession,
                 )
             } else {
                 val maskingChanged = previousConfig.maskAllText != newConfig.maskAllText ||
@@ -162,10 +163,20 @@ internal class ReplayController(
                     recordingGeneration++
                 }
                 frameCapturer?.updateConfiguration(newConfig)
-                val sessionId = currentSessionId ?: observedSessionId
+                val effectiveSnapshot = if (observedSession != null && !isStaleRevisionLocked(observedSession.revision) &&
+                    observedSession.sessionId != null &&
+                    (currentSessionId == null ||
+                        (observedSession.revision != SessionObserver.UNVERSIONED_REVISION &&
+                            observedSession.revision > currentSessionRevision))
+                ) {
+                    observedSession
+                } else {
+                    SessionObserver.SessionSnapshot(currentSessionId, currentSessionRevision)
+                }
+                val sessionId = effectiveSnapshot.sessionId
                 val shouldSampleNow = ReplaySampler.shouldSample(sessionId, newConfig.sampleRate)
-                if (shouldSampleNow != sessionSampled) {
-                    beginSessionSegmentLocked(sessionId, force = true)
+                if (shouldSampleNow != sessionSampled || (sessionId != null && sessionId != currentSessionId)) {
+                    beginSessionSegmentLocked(sessionId, effectiveSnapshot.revision, force = true)
                 } else if (maskingChanged) {
                     val activeSink = sink
                     postToWorkerLocked { activeSink?.flush() }
@@ -184,7 +195,7 @@ internal class ReplayController(
         }
 
         if (startedNow && !closed.get()) {
-            reconcileSessionRotation(observedSessionId)
+            reconcileSessionRotation(observedSession)
         }
     }
 
@@ -322,11 +333,15 @@ internal class ReplayController(
     }
 
     internal fun onSessionRotated(newSessionId: String?) {
+        onSessionRotated(SessionObserver.SessionSnapshot(newSessionId, SessionObserver.UNVERSIONED_REVISION))
+    }
+
+    internal fun onSessionRotated(snapshot: SessionObserver.SessionSnapshot) {
         synchronized(lock) {
             if (!active) {
                 return
             }
-            beginSessionSegmentLocked(newSessionId)
+            beginSessionSegmentLocked(snapshot.sessionId, snapshot.revision)
         }
     }
 
@@ -338,11 +353,11 @@ internal class ReplayController(
         var existingTeardown: TeardownHandle? = null
         synchronized(lock) {
             pendingStartAfterTeardown = false
-            pendingObservedSessionId = null
+            pendingObservedSession = null
             if (active) {
                 newTeardown = teardownLocked(
                     startAfterTeardown = false,
-                    observedSessionId = null,
+                    observedSession = null,
                 )
             } else {
                 screenNameTracker?.close()
@@ -357,7 +372,10 @@ internal class ReplayController(
         }
     }
 
-    private fun startLocked(activeConfig: ReplayConfiguration, initialSessionId: String?) {
+    private fun startLocked(
+        activeConfig: ReplayConfiguration,
+        initialSession: SessionObserver.SessionSnapshot?,
+    ) {
         val thread = HandlerThread("elastic-replay-worker").apply { start() }
         val handler = Handler(thread.looper)
         val logEmitter = ReplayLogEmitter.create(openTelemetry, activeConfig.maxChunkBytes)
@@ -414,19 +432,53 @@ internal class ReplayController(
         }
         inForeground = detectCurrentForegroundState(watcher, tracker)
 
-        sessionSubscription = sessionObserver?.addSessionRotationListener { rotatedSessionId ->
-            onSessionRotated(rotatedSessionId)
+        sessionSubscription = sessionObserver?.addSessionSnapshotRotationListener { snapshot ->
+            onSessionRotated(snapshot)
         }
 
         lastSessionRefreshMs.set(monotonicClockMs())
-        beginSessionSegmentLocked(initialSessionId)
+        beginSessionSegmentLocked(
+            sessionId = initialSession?.sessionId,
+            revision = initialSession?.revision ?: SessionObserver.UNVERSIONED_REVISION,
+        )
         capturer.start(activeConfig)
         if (!sessionSampled || manuallyPaused || !inForeground) {
             capturer.pause()
         }
     }
 
-    private fun beginSessionSegmentLocked(sessionId: String?, force: Boolean = false) {
+    private fun isStaleRevisionLocked(revision: Long): Boolean {
+        return revision != SessionObserver.UNVERSIONED_REVISION &&
+            currentSessionRevision != SessionObserver.UNVERSIONED_REVISION &&
+            revision < currentSessionRevision
+    }
+
+    private fun pickNewerSnapshot(
+        existing: SessionObserver.SessionSnapshot?,
+        candidate: SessionObserver.SessionSnapshot?,
+    ): SessionObserver.SessionSnapshot? {
+        if (candidate == null) return existing
+        if (existing == null) return candidate
+        if (existing.revision != SessionObserver.UNVERSIONED_REVISION &&
+            candidate.revision != SessionObserver.UNVERSIONED_REVISION &&
+            candidate.revision < existing.revision
+        ) {
+            return existing
+        }
+        return candidate
+    }
+
+    private fun beginSessionSegmentLocked(
+        sessionId: String?,
+        revision: Long = SessionObserver.UNVERSIONED_REVISION,
+        force: Boolean = false,
+    ) {
+        if (isStaleRevisionLocked(revision)) {
+            return
+        }
+        if (revision != SessionObserver.UNVERSIONED_REVISION) {
+            currentSessionRevision = revision
+        }
         val activeSink = sink
         val activeEmitter = emitter
         val effectiveSessionId = sessionId ?: segmentIdGenerator()
@@ -562,7 +614,7 @@ internal class ReplayController(
 
     private fun teardownLocked(
         startAfterTeardown: Boolean,
-        observedSessionId: String?,
+        observedSession: SessionObserver.SessionSnapshot?,
     ): TeardownHandle {
         active = false
         sessionSampled = false
@@ -597,7 +649,7 @@ internal class ReplayController(
         workerThread = null
         inFlightTeardown = handle
         pendingStartAfterTeardown = startAfterTeardown
-        pendingObservedSessionId = observedSessionId
+        pendingObservedSession = observedSession
         return handle
     }
 
@@ -631,17 +683,17 @@ internal class ReplayController(
 
     private fun completeTeardown(handle: TeardownHandle) {
         var startedNow = false
-        var initialSessionId: String? = null
+        var initialSession: SessionObserver.SessionSnapshot? = null
         try {
             synchronized(lock) {
                 if (inFlightTeardown === handle) {
                     inFlightTeardown = null
                     val shouldStart = pendingStartAfterTeardown && !closed.get() && config.enabled && isApiSupported()
-                    initialSessionId = pendingObservedSessionId
+                    initialSession = pendingObservedSession
                     pendingStartAfterTeardown = false
-                    pendingObservedSessionId = null
+                    pendingObservedSession = null
                     if (shouldStart && !active) {
-                        startLocked(config, initialSessionId)
+                        startLocked(config, initialSession)
                         startedNow = true
                     } else if (!active) {
                         screenNameTracker?.close()
@@ -653,7 +705,7 @@ internal class ReplayController(
             handle.completed.countDown()
         }
         if (startedNow && !closed.get()) {
-            reconcileSessionRotation(initialSessionId)
+            reconcileSessionRotation(initialSession)
         }
     }
 
@@ -710,18 +762,19 @@ internal class ReplayController(
         }
         lastSessionRefreshMs.set(monotonicClockMs())
         val previousSessionId = synchronized(lock) { currentSessionId }
-        val latestSessionId = observer.getCurrentSessionId()
-        if (latestSessionId != null && latestSessionId != previousSessionId) {
-            onSessionRotated(latestSessionId)
-            return true
+        val latest = observer.getCurrentSessionSnapshot()
+        if (latest.sessionId != null) {
+            onSessionRotated(latest)
         }
         return synchronized(lock) { currentSessionId != previousSessionId }
     }
 
-    private fun reconcileSessionRotation(observedSessionId: String?) {
-        val latestSessionId = sessionObserver?.getCurrentSessionId()
-        if (latestSessionId != null && latestSessionId != observedSessionId) {
-            onSessionRotated(latestSessionId)
+    private fun reconcileSessionRotation(observedSession: SessionObserver.SessionSnapshot?) {
+        val latest = sessionObserver?.getCurrentSessionSnapshot() ?: return
+        if (latest.sessionId != null &&
+            (latest.sessionId != observedSession?.sessionId || latest.revision != observedSession?.revision)
+        ) {
+            onSessionRotated(latest)
         }
     }
 

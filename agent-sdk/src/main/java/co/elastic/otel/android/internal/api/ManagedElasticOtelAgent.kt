@@ -71,6 +71,11 @@ class ManagedElasticOtelAgent private constructor(
         return features.sessionManager.getSession()?.getId()
     }
 
+    override fun getCurrentSessionSnapshot(): SessionObserver.SessionSnapshot {
+        val (sessionId, revision) = features.sessionManager.getSessionWithRevision()
+        return SessionObserver.SessionSnapshot(sessionId, revision)
+    }
+
     override fun addSessionRotationListener(
         listener: SessionObserver.SessionRotationListener
     ): java.io.Closeable {
@@ -79,6 +84,22 @@ class ManagedElasticOtelAgent private constructor(
 
             override fun onSessionChanged(sessionId: String?) {
                 listener.onSessionRotated(sessionId)
+            }
+        }
+        features.sessionManager.addListener(delegate)
+        return java.io.Closeable {
+            features.sessionManager.removeListener(delegate)
+        }
+    }
+
+    override fun addSessionSnapshotRotationListener(
+        listener: SessionObserver.SessionSnapshotRotationListener
+    ): java.io.Closeable {
+        val delegate = object : SessionManager.Listener {
+            override fun onSessionChanged() = Unit
+
+            override fun onSessionChanged(sessionId: String?, revision: Long) {
+                listener.onSessionRotated(SessionObserver.SessionSnapshot(sessionId, revision))
             }
         }
         features.sessionManager.addListener(delegate)

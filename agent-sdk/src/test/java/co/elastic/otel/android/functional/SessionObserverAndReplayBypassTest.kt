@@ -428,6 +428,60 @@ class SessionObserverAndReplayBypassTest {
     }
 
     @Test
+    fun `SampleRateManager initialization does not overwrite an intervening inline session rotation`() {
+        val app = RuntimeEnvironment.getApplication()
+        val serviceManager = ServiceManager.create(app)
+        // Simulate a stale cached enabled flag left over from a previous session A.
+        val sampleRateCache =
+            co.elastic.otel.android.internal.utilities.cache.PreferencesIntegerCacheHandler(
+                "sample_rate_export_enabled",
+                serviceManager.getPreferencesService(),
+                -1,
+            )
+        sampleRateCache.store(1)
+
+        val idGenerator = mockk<SessionIdGenerator>()
+        every { idGenerator.generate() }.returnsMany("session-B")
+
+        val features = ManagedElasticOtelAgent.ManagedFeatures.Builder(app)
+            .setSntpClient(DummySntpClient())
+            .setDiskBufferingConfiguration(DiskBufferingConfiguration.disabled())
+            .setSessionIdGenerator(idGenerator)
+            .build(serviceManager, SystemTimeProvider())
+
+        val sampleRateManager =
+            co.elastic.otel.android.internal.features.sessionmanager.samplerate.SampleRateManager.create(
+                serviceManager,
+                features.exporterGateManager,
+                null,
+                0.0,
+                features.sessionManager::peekSessionId,
+            )
+        features.sessionManager.addInlineListener(sampleRateManager)
+
+        val created = ManagedElasticOtelAgent.Builder()
+            .setProcessorFactory(SimpleProcessorFactory())
+            .setExporterProvider(inMemoryExporters)
+            .build(serviceManager, features)
+        agent = created
+
+        // Inline rotation to session B evaluates 0.0 (unsampled) before initialize() runs.
+        assertThat(created.getCurrentSessionId()).isEqualTo("session-B")
+        assertThat(sampleRateManager.allowSignalExporting("session-B")).isFalse()
+
+        // Restore stale cache value as if setUpInitialPolicy read before the rotation; initialize() must not overwrite B.
+        sampleRateCache.store(1)
+        sampleRateManager.initialize()
+
+        await.atMost(Duration.ofSeconds(2)).until {
+            created.getExporterGateManager().allGatesAreOpen()
+        }
+
+        assertThat(sampleRateManager.allowSignalExporting()).isFalse()
+        assertThat(sampleRateManager.allowSignalExporting("session-B")).isFalse()
+    }
+
+    @Test
     fun `ManagedElasticOtelAgent exposes effective SNTP-adjusted AgentClock`() {
         val created = initialize()
         agent = created

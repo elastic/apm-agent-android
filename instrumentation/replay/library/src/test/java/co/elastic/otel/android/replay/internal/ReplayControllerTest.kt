@@ -1207,4 +1207,70 @@ class ReplayControllerTest {
 
         controller.close()
     }
+
+    @Test
+    fun `stale session snapshot with older revision cannot overwrite newer session state`() {
+        val exporter = InMemoryLogRecordExporter.create()
+        val otel = OpenTelemetrySdk.builder()
+            .setLoggerProvider(
+                SdkLoggerProvider.builder()
+                    .addLogRecordProcessor(SimpleLogRecordProcessor.create(exporter))
+                    .build(),
+            )
+            .build()
+
+        var snapshot = SessionObserver.SessionSnapshot("00000000-0000-0000-0000-000000000001", revision = 1L)
+        val snapshotListeners = CopyOnWriteArrayList<SessionObserver.SessionSnapshotRotationListener>()
+        val versionedObserver = object : SessionObserver {
+            override fun getCurrentSessionId(): String? = snapshot.sessionId
+            override fun getCurrentSessionSnapshot(): SessionObserver.SessionSnapshot = snapshot
+            override fun addSessionRotationListener(
+                listener: SessionObserver.SessionRotationListener,
+            ): Closeable = Closeable {}
+
+            override fun addSessionSnapshotRotationListener(
+                listener: SessionObserver.SessionSnapshotRotationListener,
+            ): Closeable {
+                snapshotListeners.add(listener)
+                return Closeable { snapshotListeners.remove(listener) }
+            }
+        }
+
+        val controller = ReplayController(
+            application = RuntimeEnvironment.getApplication(),
+            openTelemetry = otel,
+            sessionObserver = versionedObserver,
+            sinkFactory = { _, emitter -> FakeReplaySink(emitter) },
+            apiLevelProvider = { 33 },
+        )
+
+        controller.updateConfiguration(
+            ReplayConfiguration.builder().setEnabled(true).setSampleRate(1.0).build(),
+        )
+        controller.flush()
+
+        // Advance to revision 2 (session B).
+        val sessionB = SessionObserver.SessionSnapshot("00000000-0000-0000-0000-000000000002", revision = 2L)
+        snapshot = sessionB
+        snapshotListeners.forEach { it.onSessionRotated(sessionB) }
+        controller.flush()
+        val segmentB = controller.getCurrentSegmentId()
+
+        // Deliver a delayed/stale callback for revision 1 (session A) after revision 2 is already active.
+        val staleSessionA = SessionObserver.SessionSnapshot("00000000-0000-0000-0000-000000000001", revision = 1L)
+        snapshotListeners.forEach { it.onSessionRotated(staleSessionA) }
+        controller.flush()
+
+        assertThat(controller.getCurrentSegmentId()).isEqualTo(segmentB)
+        val sessionIdKey = io.opentelemetry.api.common.AttributeKey.stringKey("session.id")
+        val startSessions = exporter.finishedLogRecordItems
+            .filter { it.eventName == ReplayLogEmitter.EVENT_REPLAY_START }
+            .map { it.attributes.get(sessionIdKey) }
+        assertThat(startSessions).containsExactly(
+            "00000000-0000-0000-0000-000000000001",
+            "00000000-0000-0000-0000-000000000002",
+        )
+
+        controller.close()
+    }
 }

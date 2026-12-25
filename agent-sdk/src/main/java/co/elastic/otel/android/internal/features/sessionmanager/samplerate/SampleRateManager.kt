@@ -43,6 +43,7 @@ internal class SampleRateManager private constructor(
 ) : SessionManager.Listener {
     private val allowSignalExporting = AtomicBoolean(false)
     private val sessionDecisionsLock = Any()
+    private var rotationObserved = false
     private val sessionDecisions = object : LinkedHashMap<String, Boolean>(
         MAX_TRACKED_SESSION_DECISIONS,
         0.75f,
@@ -61,23 +62,40 @@ internal class SampleRateManager private constructor(
     }
 
     private fun setUpInitialPolicy() {
-        val enabledFlag = enabledExportingCache.retrieve()
+        // Peek current session outside sessionDecisionsLock to preserve lock order
+        // (SessionManager invokes inline listeners while holding sessionLock).
         val initialSessionId = currentSessionIdProvider()
-        if (enabledFlag == FLAG_UNSET) {
-            evaluateSampleRate(initialSessionId)
-        } else {
-            val enabled = enabledFlag == FLAG_ENABLED
-            allowSignalExporting.set(enabled)
-            recordSessionDecision(initialSessionId, enabled)
+        synchronized(sessionDecisionsLock) {
+            // An inline rotation already evaluated and persisted the current session's policy.
+            if (rotationObserved) {
+                return
+            }
+            if (!initialSessionId.isNullOrBlank() && sessionDecisions.containsKey(initialSessionId)) {
+                return
+            }
+            val enabledFlag = enabledExportingCache.retrieve()
+            if (enabledFlag == FLAG_UNSET) {
+                evaluateSampleRateLocked(initialSessionId)
+            } else {
+                val enabled = enabledFlag == FLAG_ENABLED
+                allowSignalExporting.set(enabled)
+                recordSessionDecisionLocked(initialSessionId, enabled)
+            }
         }
     }
 
     override fun onSessionChanged() {
-        evaluateSampleRate(null)
+        synchronized(sessionDecisionsLock) {
+            rotationObserved = true
+            evaluateSampleRateLocked(null)
+        }
     }
 
     override fun onSessionChanged(sessionId: String?) {
-        evaluateSampleRate(sessionId)
+        synchronized(sessionDecisionsLock) {
+            rotationObserved = true
+            evaluateSampleRateLocked(sessionId)
+        }
     }
 
     fun allowSignalExporting(): Boolean {
@@ -93,20 +111,18 @@ internal class SampleRateManager private constructor(
         return allowSignalExporting.get()
     }
 
-    private fun evaluateSampleRate(sessionId: String?) {
+    private fun evaluateSampleRateLocked(sessionId: String?) {
         val enable = shouldEnableSignalExporting()
         enabledExportingCache.store(if (enable) FLAG_ENABLED else FLAG_DISABLED)
         allowSignalExporting.set(enable)
-        recordSessionDecision(sessionId, enable)
+        recordSessionDecisionLocked(sessionId, enable)
     }
 
-    private fun recordSessionDecision(sessionId: String?, enabled: Boolean) {
+    private fun recordSessionDecisionLocked(sessionId: String?, enabled: Boolean) {
         if (sessionId.isNullOrBlank()) {
             return
         }
-        synchronized(sessionDecisionsLock) {
-            sessionDecisions[sessionId] = enabled
-        }
+        sessionDecisions[sessionId] = enabled
     }
 
     private fun shouldEnableSignalExporting(): Boolean {

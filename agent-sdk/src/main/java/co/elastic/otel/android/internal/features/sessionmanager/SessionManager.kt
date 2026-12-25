@@ -45,7 +45,9 @@ internal class SessionManager private constructor(
     @GuardedBy("sessionLock")
     private var session: InnerSession? = null
     @GuardedBy("sessionLock")
-    private val pendingNotifications = LinkedList<String?>()
+    private var sessionRevision: Long = 0L
+    @GuardedBy("sessionLock")
+    private val pendingNotifications = LinkedList<SessionNotification>()
     @GuardedBy("sessionLock")
     private var drainingNotifications = false
     private val sessionLock = Any()
@@ -88,12 +90,18 @@ internal class SessionManager private constructor(
                     cachedSessionIdExpireTime.retrieve() ?: 0,
                     cachedSessionIdIdleTime.retrieve() ?: 0
                 )
+                sessionRevision++
             }
         }
     }
 
     override fun getSession(): Session? {
-        val result: Session?
+        return getSessionWithRevision().first?.let { Session.create(it) }
+    }
+
+    internal fun getSessionWithRevision(): Pair<String?, Long> {
+        val resultId: String?
+        val revision: Long
         val rotated: Boolean
         synchronized(sessionLock) {
             var currentSession = session
@@ -106,15 +114,16 @@ internal class SessionManager private constructor(
             if (currentSession != null) {
                 currentSession.idleTime = getNextIdleTime()
                 cachedSessionIdIdleTime.store(currentSession.idleTime)
-                result = Session.create(currentSession.id)
+                resultId = currentSession.id
             } else {
-                result = null
+                resultId = null
             }
+            revision = sessionRevision
         }
         if (rotated) {
             drainSessionChangeNotifications()
         }
-        return result
+        return resultId to revision
     }
 
     internal fun peekSessionId(): String? = synchronized(sessionLock) {
@@ -153,6 +162,8 @@ internal class SessionManager private constructor(
             return false
         }
         session = value
+        sessionRevision++
+        val revision = sessionRevision
         if (value != null) {
             cachedSessionId.store(value.id)
             cachedSessionIdExpireTime.store(value.expireTime)
@@ -163,26 +174,26 @@ internal class SessionManager private constructor(
             cachedSessionIdIdleTime.clear()
         }
         inlineListeners.forEach {
-            it.onSessionChanged(value?.id)
+            it.onSessionChanged(value?.id, revision)
         }
-        pendingNotifications.addLast(value?.id)
+        pendingNotifications.addLast(SessionNotification(value?.id, revision))
         return true
     }
 
     private fun drainSessionChangeNotifications() {
-        var nextSessionId: String? = null
+        var nextNotification: SessionNotification
         synchronized(sessionLock) {
             if (drainingNotifications || pendingNotifications.isEmpty()) {
                 return
             }
             drainingNotifications = true
-            nextSessionId = pendingNotifications.removeFirst()
+            nextNotification = pendingNotifications.removeFirst()
         }
         var stillDraining = true
         try {
             while (true) {
                 listeners.forEach {
-                    it.onSessionChanged(nextSessionId)
+                    it.onSessionChanged(nextNotification.sessionId, nextNotification.revision)
                 }
                 synchronized(sessionLock) {
                     if (pendingNotifications.isEmpty()) {
@@ -190,7 +201,7 @@ internal class SessionManager private constructor(
                         stillDraining = false
                         return
                     }
-                    nextSessionId = pendingNotifications.removeFirst()
+                    nextNotification = pendingNotifications.removeFirst()
                 }
             }
         } finally {
@@ -229,7 +240,13 @@ internal class SessionManager private constructor(
         fun onSessionChanged(sessionId: String?) {
             onSessionChanged()
         }
+
+        fun onSessionChanged(sessionId: String?, revision: Long) {
+            onSessionChanged(sessionId)
+        }
     }
+
+    private data class SessionNotification(val sessionId: String?, val revision: Long)
 
     private data class InnerSession(val id: String, val expireTime: Long, var idleTime: Long)
 }

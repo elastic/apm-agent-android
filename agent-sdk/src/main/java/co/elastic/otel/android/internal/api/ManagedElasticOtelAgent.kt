@@ -22,6 +22,8 @@ import android.app.Application
 import co.elastic.otel.android.exporters.ExporterProvider
 import co.elastic.otel.android.features.diskbuffering.DiskBufferingConfiguration
 import co.elastic.otel.android.features.session.SessionIdGenerator
+import co.elastic.otel.android.instrumentation.internal.AgentClock
+import co.elastic.otel.android.instrumentation.internal.SessionObserver
 import co.elastic.otel.android.interceptor.Interceptor
 import co.elastic.otel.android.internal.features.clock.ElasticClockManager
 import co.elastic.otel.android.internal.features.conditionaldrop.ConditionalDropManager
@@ -51,7 +53,7 @@ class ManagedElasticOtelAgent private constructor(
     private val serviceManager: ServiceManager,
     internal val openTelemetry: ElasticOpenTelemetry,
     internal val features: ManagedFeatures
-) : ManagedElasticOtelAgentContract {
+) : ManagedElasticOtelAgentContract, SessionObserver, AgentClock {
 
     init {
         features.elasticClockManager.initialize()
@@ -59,6 +61,51 @@ class ManagedElasticOtelAgent private constructor(
         features.sessionManager.initialize()
         features.exporterGateManager.initialize()
         features.instrumentationManager.initialize(this)
+    }
+
+    override fun currentTimeMillis(): Long {
+        return features.elasticClockManager.getClock().now() / 1_000_000L
+    }
+
+    override fun getCurrentSessionId(): String? {
+        return features.sessionManager.getSession()?.getId()
+    }
+
+    override fun getCurrentSessionSnapshot(): SessionObserver.SessionSnapshot {
+        val (sessionId, revision) = features.sessionManager.getSessionWithRevision()
+        return SessionObserver.SessionSnapshot(sessionId, revision)
+    }
+
+    override fun addSessionRotationListener(
+        listener: SessionObserver.SessionRotationListener
+    ): java.io.Closeable {
+        val delegate = object : SessionManager.Listener {
+            override fun onSessionChanged() = Unit
+
+            override fun onSessionChanged(sessionId: String?) {
+                listener.onSessionRotated(sessionId)
+            }
+        }
+        features.sessionManager.addListener(delegate)
+        return java.io.Closeable {
+            features.sessionManager.removeListener(delegate)
+        }
+    }
+
+    override fun addSessionSnapshotRotationListener(
+        listener: SessionObserver.SessionSnapshotRotationListener
+    ): java.io.Closeable {
+        val delegate = object : SessionManager.Listener {
+            override fun onSessionChanged() = Unit
+
+            override fun onSessionChanged(sessionId: String?, revision: Long) {
+                listener.onSessionRotated(SessionObserver.SessionSnapshot(sessionId, revision))
+            }
+        }
+        features.sessionManager.addListener(delegate)
+        return java.io.Closeable {
+            features.sessionManager.removeListener(delegate)
+        }
     }
 
     override fun getOpenTelemetry(): OpenTelemetry {

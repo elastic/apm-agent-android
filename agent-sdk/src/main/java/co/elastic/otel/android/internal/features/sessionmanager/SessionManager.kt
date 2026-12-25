@@ -27,6 +27,7 @@ import co.elastic.otel.android.internal.time.SystemTimeProvider
 import co.elastic.otel.android.internal.utilities.cache.CacheHandler
 import co.elastic.otel.android.internal.utilities.cache.PreferencesLongCacheHandler
 import co.elastic.otel.android.internal.utilities.cache.PreferencesStringCacheHandler
+import java.util.LinkedList
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 
@@ -43,7 +44,14 @@ internal class SessionManager private constructor(
 ) : SessionProvider {
     @GuardedBy("sessionLock")
     private var session: InnerSession? = null
+    @GuardedBy("sessionLock")
+    private var sessionRevision: Long = 0L
+    @GuardedBy("sessionLock")
+    private val pendingNotifications = LinkedList<SessionNotification>()
+    @GuardedBy("sessionLock")
+    private var drainingNotifications = false
     private val sessionLock = Any()
+    private val inlineListeners = CopyOnWriteArrayList<Listener>()
     private val listeners = CopyOnWriteArrayList<Listener>()
 
     companion object {
@@ -82,52 +90,126 @@ internal class SessionManager private constructor(
                     cachedSessionIdExpireTime.retrieve() ?: 0,
                     cachedSessionIdIdleTime.retrieve() ?: 0
                 )
+                sessionRevision++
             }
         }
     }
 
-    override fun getSession(): Session? = synchronized(sessionLock) {
-        var currentSession = session
-        if (currentSession == null || !isValid(currentSession)) {
-            currentSession = generateSession()
-            setSession(currentSession)
+    override fun getSession(): Session? {
+        return getSessionWithRevision().first?.let { Session.create(it) }
+    }
+
+    internal fun getSessionWithRevision(): Pair<String?, Long> {
+        val resultId: String?
+        val revision: Long
+        val rotated: Boolean
+        synchronized(sessionLock) {
+            var currentSession = session
+            if (currentSession == null || !isValid(currentSession)) {
+                currentSession = generateSession()
+                rotated = setSessionLocked(currentSession)
+            } else {
+                rotated = false
+            }
+            if (currentSession != null) {
+                currentSession.idleTime = getNextIdleTime()
+                cachedSessionIdIdleTime.store(currentSession.idleTime)
+                resultId = currentSession.id
+            } else {
+                resultId = null
+            }
+            revision = sessionRevision
         }
-        if (currentSession != null) {
-            currentSession.idleTime = getNextIdleTime()
-            cachedSessionIdIdleTime.store(currentSession.idleTime)
-            return Session.create(currentSession.id)
+        if (rotated) {
+            drainSessionChangeNotifications()
         }
-        return null
+        return resultId to revision
+    }
+
+    internal fun peekSessionId(): String? = synchronized(sessionLock) {
+        session?.id
     }
 
     internal fun clearSession() {
-        setSession(null)
+        val rotated = synchronized(sessionLock) {
+            setSessionLocked(null)
+        }
+        if (rotated) {
+            drainSessionChangeNotifications()
+        }
+    }
+
+    /**
+     * Registers a lightweight internal listener invoked under [sessionLock] atomically with
+     * session publication (e.g. sampling policy updates). Must not call back into external
+     * locks that may call [getSession].
+     */
+    internal fun addInlineListener(listener: Listener) {
+        inlineListeners.addIfAbsent(listener)
     }
 
     internal fun addListener(listener: Listener) {
         listeners.addIfAbsent(listener)
     }
 
-    private fun setSession(value: InnerSession?) = synchronized(sessionLock) {
+    internal fun removeListener(listener: Listener) {
+        inlineListeners.remove(listener)
+        listeners.remove(listener)
+    }
+
+    private fun setSessionLocked(value: InnerSession?): Boolean {
         if (session?.id == value?.id) {
-            return
+            return false
         }
         session = value
-        session?.let {
-            cachedSessionId.store(it.id)
-            cachedSessionIdExpireTime.store(it.expireTime)
-            cachedSessionIdIdleTime.store(it.idleTime)
-        } ?: {
+        sessionRevision++
+        val revision = sessionRevision
+        if (value != null) {
+            cachedSessionId.store(value.id)
+            cachedSessionIdExpireTime.store(value.expireTime)
+            cachedSessionIdIdleTime.store(value.idleTime)
+        } else {
             cachedSessionId.clear()
             cachedSessionIdExpireTime.clear()
             cachedSessionIdIdleTime.clear()
         }
-        notifySessionChange()
+        inlineListeners.forEach {
+            it.onSessionChanged(value?.id, revision)
+        }
+        pendingNotifications.addLast(SessionNotification(value?.id, revision))
+        return true
     }
 
-    private fun notifySessionChange() {
-        listeners.forEach {
-            it.onSessionChanged()
+    private fun drainSessionChangeNotifications() {
+        var nextNotification: SessionNotification
+        synchronized(sessionLock) {
+            if (drainingNotifications || pendingNotifications.isEmpty()) {
+                return
+            }
+            drainingNotifications = true
+            nextNotification = pendingNotifications.removeFirst()
+        }
+        var stillDraining = true
+        try {
+            while (true) {
+                listeners.forEach {
+                    it.onSessionChanged(nextNotification.sessionId, nextNotification.revision)
+                }
+                synchronized(sessionLock) {
+                    if (pendingNotifications.isEmpty()) {
+                        drainingNotifications = false
+                        stillDraining = false
+                        return
+                    }
+                    nextNotification = pendingNotifications.removeFirst()
+                }
+            }
+        } finally {
+            if (stillDraining) {
+                synchronized(sessionLock) {
+                    drainingNotifications = false
+                }
+            }
         }
     }
 
@@ -154,7 +236,17 @@ internal class SessionManager private constructor(
 
     interface Listener {
         fun onSessionChanged()
+
+        fun onSessionChanged(sessionId: String?) {
+            onSessionChanged()
+        }
+
+        fun onSessionChanged(sessionId: String?, revision: Long) {
+            onSessionChanged(sessionId)
+        }
     }
+
+    private data class SessionNotification(val sessionId: String?, val revision: Long)
 
     private data class InnerSession(val id: String, val expireTime: Long, var idleTime: Long)
 }

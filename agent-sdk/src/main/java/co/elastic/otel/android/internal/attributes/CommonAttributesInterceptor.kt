@@ -47,7 +47,9 @@ internal class CommonAttributesInterceptor(
         val networkType = networkService.getType()
 
         builder.put(NetworkIncubatingAttributes.NETWORK_CONNECTION_TYPE, networkType.name)
-        sessionProvider.getSession()?.getId()?.let { builder.put(SESSION_ID_ATTRIBUTE_KEY, it) }
+        if (item.get(SESSION_ID_ATTRIBUTE_KEY).isNullOrBlank()) {
+            sessionProvider.getSession()?.getId()?.let { builder.put(SESSION_ID_ATTRIBUTE_KEY, it) }
+        }
 
         if (networkType is NetworkType.Cell) {
             networkType.subTypeName?.let {

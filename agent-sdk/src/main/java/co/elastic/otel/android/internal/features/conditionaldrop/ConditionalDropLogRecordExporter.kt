@@ -29,14 +29,25 @@ import io.opentelemetry.sdk.logs.export.LogRecordExporter
  */
 internal class ConditionalDropLogRecordExporter(
     private val delegate: LogRecordExporter,
-    private val drop: (SignalType) -> Boolean
+    private val drop: ((SignalType) -> Boolean)?,
+    private val dropRecord: ((LogRecordData) -> Boolean)? = null
 ) : LogRecordExporter {
 
     override fun export(logs: MutableCollection<LogRecordData>): CompletableResultCode {
-        if (drop(SignalType.LOG)) {
+        if (drop?.invoke(SignalType.LOG) == true) {
             return CompletableResultCode.ofSuccess()
         }
-        return delegate.export(logs)
+        val recordDrop = dropRecord ?: return delegate.export(logs)
+        val retained = ArrayList<LogRecordData>(logs.size)
+        for (record in logs) {
+            if (!recordDrop(record)) {
+                retained.add(record)
+            }
+        }
+        if (retained.isEmpty()) {
+            return CompletableResultCode.ofSuccess()
+        }
+        return delegate.export(retained)
     }
 
     override fun flush(): CompletableResultCode {

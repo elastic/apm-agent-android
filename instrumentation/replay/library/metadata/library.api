@@ -1,0 +1,71 @@
+public final class co/elastic/otel/android/replay/ElasticSessionReplay {
+	public static final field INSTANCE Lco/elastic/otel/android/replay/ElasticSessionReplay;
+	public static final field MASK_VIEW_TAG Ljava/lang/String;
+	public static final field UNMASK_VIEW_TAG Ljava/lang/String;
+	public static final fun configure (Lco/elastic/otel/android/replay/ReplayConfiguration;)V
+	public static final fun flush ()V
+	public static final fun getConfiguration ()Lco/elastic/otel/android/replay/ReplayConfiguration;
+	public static final fun isRecording ()Z
+	public static final fun maskView (Landroid/view/View;)V
+	public static final fun pause ()V
+	public static final fun resume ()V
+	public static final fun setScreenName (Ljava/lang/String;)V
+	public static final fun unmaskView (Landroid/view/View;)V
+}
+
+public final class co/elastic/otel/android/replay/ReplayConfiguration {
+	public static final field Companion Lco/elastic/otel/android/replay/ReplayConfiguration$Companion;
+	public static final field DEFAULT_FRAME_RATE I
+	public static final field DEFAULT_MAX_CHUNK_BYTES I
+	public static final field DEFAULT_SAMPLE_RATE D
+	public static final field DEFAULT_SCALE F
+	public static final field DEFAULT_SEGMENT_DURATION_MS J
+	public static final field DEFAULT_VIDEO_BIT_RATE I
+	public static final field MAX_FRAME_RATE I
+	public static final field MAX_SCALE F
+	public static final field MIN_CHUNK_BYTES I
+	public static final field MIN_FRAME_RATE I
+	public static final field MIN_SCALE F
+	public static final field MIN_SEGMENT_DURATION_MS J
+	public static final fun builder ()Lco/elastic/otel/android/replay/ReplayConfiguration$Builder;
+	public static final fun disabled ()Lco/elastic/otel/android/replay/ReplayConfiguration;
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getEnabled ()Z
+	public final fun getFrameRate ()I
+	public final fun getMaskAllImages ()Z
+	public final fun getMaskAllInputs ()Z
+	public final fun getMaskAllText ()Z
+	public final fun getMaskViewClasses ()Ljava/util/Set;
+	public final fun getMaxChunkBytes ()I
+	public final fun getSampleRate ()D
+	public final fun getScale ()F
+	public final fun getSegmentDurationMs ()J
+	public final fun getUnmaskViewClasses ()Ljava/util/Set;
+	public final fun getVideoBitRate ()I
+	public fun hashCode ()I
+	public final fun toBuilder ()Lco/elastic/otel/android/replay/ReplayConfiguration$Builder;
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class co/elastic/otel/android/replay/ReplayConfiguration$Builder {
+	public fun <init> ()V
+	public final fun build ()Lco/elastic/otel/android/replay/ReplayConfiguration;
+	public final fun setEnabled (Z)Lco/elastic/otel/android/replay/ReplayConfiguration$Builder;
+	public final fun setFrameRate (I)Lco/elastic/otel/android/replay/ReplayConfiguration$Builder;
+	public final fun setMaskAllImages (Z)Lco/elastic/otel/android/replay/ReplayConfiguration$Builder;
+	public final fun setMaskAllInputs (Z)Lco/elastic/otel/android/replay/ReplayConfiguration$Builder;
+	public final fun setMaskAllText (Z)Lco/elastic/otel/android/replay/ReplayConfiguration$Builder;
+	public final fun setMaskViewClasses (Ljava/util/Set;)Lco/elastic/otel/android/replay/ReplayConfiguration$Builder;
+	public final fun setMaxChunkBytes (I)Lco/elastic/otel/android/replay/ReplayConfiguration$Builder;
+	public final fun setSampleRate (D)Lco/elastic/otel/android/replay/ReplayConfiguration$Builder;
+	public final fun setScale (F)Lco/elastic/otel/android/replay/ReplayConfiguration$Builder;
+	public final fun setSegmentDurationMs (J)Lco/elastic/otel/android/replay/ReplayConfiguration$Builder;
+	public final fun setUnmaskViewClasses (Ljava/util/Set;)Lco/elastic/otel/android/replay/ReplayConfiguration$Builder;
+	public final fun setVideoBitRate (I)Lco/elastic/otel/android/replay/ReplayConfiguration$Builder;
+}
+
+public final class co/elastic/otel/android/replay/ReplayConfiguration$Companion {
+	public final fun builder ()Lco/elastic/otel/android/replay/ReplayConfiguration$Builder;
+	public final fun disabled ()Lco/elastic/otel/android/replay/ReplayConfiguration;
+}
+

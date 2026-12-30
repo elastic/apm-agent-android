@@ -154,11 +154,13 @@ internal class MutableExporterProvider(
             ExportProtocol.HTTP -> OtlpHttpLogRecordExporter.builder()
                 .setEndpoint(configuration.getUrl())
                 .setHeaders { configuration.getHeaders() }
+                .setCompression("gzip")
                 .build()
 
             ExportProtocol.GRPC -> OtlpGrpcLogRecordExporter.builder()
                 .setEndpoint(configuration.getUrl())
                 .setHeaders { configuration.getHeaders() }
+                .setCompression("gzip")
                 .build()
         }
     }

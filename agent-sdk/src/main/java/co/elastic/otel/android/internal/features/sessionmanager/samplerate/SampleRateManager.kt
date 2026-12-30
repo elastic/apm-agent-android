@@ -38,9 +38,21 @@ internal class SampleRateManager private constructor(
     private val enabledExportingCache: CacheHandler<Int>,
     private val backgroundWorkService: BackgroundWorkService,
     private val numberTools: NumberTools,
-    private val gateManager: ExporterGateManager
+    private val gateManager: ExporterGateManager,
+    private val currentSessionIdProvider: () -> String? = { null }
 ) : SessionManager.Listener {
     private val allowSignalExporting = AtomicBoolean(false)
+    private val sessionDecisionsLock = Any()
+    private var rotationObserved = false
+    private val sessionDecisions = object : LinkedHashMap<String, Boolean>(
+        MAX_TRACKED_SESSION_DECISIONS,
+        0.75f,
+        true
+    ) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean {
+            return size > MAX_TRACKED_SESSION_DECISIONS
+        }
+    }
 
     fun initialize() {
         backgroundWorkService.submit {
@@ -50,26 +62,67 @@ internal class SampleRateManager private constructor(
     }
 
     private fun setUpInitialPolicy() {
-        val enabledFlag = enabledExportingCache.retrieve()
-        if (enabledFlag == FLAG_UNSET) {
-            evaluateSampleRate()
-        } else {
-            allowSignalExporting.set(enabledFlag == FLAG_ENABLED)
+        // Peek current session outside sessionDecisionsLock to preserve lock order
+        // (SessionManager invokes inline listeners while holding sessionLock).
+        val initialSessionId = currentSessionIdProvider()
+        synchronized(sessionDecisionsLock) {
+            // An inline rotation already evaluated and persisted the current session's policy.
+            if (rotationObserved) {
+                return
+            }
+            if (!initialSessionId.isNullOrBlank() && sessionDecisions.containsKey(initialSessionId)) {
+                return
+            }
+            val enabledFlag = enabledExportingCache.retrieve()
+            if (enabledFlag == FLAG_UNSET) {
+                evaluateSampleRateLocked(initialSessionId)
+            } else {
+                val enabled = enabledFlag == FLAG_ENABLED
+                allowSignalExporting.set(enabled)
+                recordSessionDecisionLocked(initialSessionId, enabled)
+            }
         }
     }
 
     override fun onSessionChanged() {
-        evaluateSampleRate()
+        synchronized(sessionDecisionsLock) {
+            rotationObserved = true
+            evaluateSampleRateLocked(null)
+        }
+    }
+
+    override fun onSessionChanged(sessionId: String?) {
+        synchronized(sessionDecisionsLock) {
+            rotationObserved = true
+            evaluateSampleRateLocked(sessionId)
+        }
     }
 
     fun allowSignalExporting(): Boolean {
         return allowSignalExporting.get()
     }
 
-    private fun evaluateSampleRate() {
+    fun allowSignalExporting(sessionId: String?): Boolean {
+        if (!sessionId.isNullOrBlank()) {
+            synchronized(sessionDecisionsLock) {
+                sessionDecisions[sessionId]?.let { return it }
+            }
+        }
+        return allowSignalExporting.get()
+    }
+
+    private fun evaluateSampleRateLocked(sessionId: String?) {
         val enable = shouldEnableSignalExporting()
         enabledExportingCache.store(if (enable) FLAG_ENABLED else FLAG_DISABLED)
         allowSignalExporting.set(enable)
+        recordSessionDecisionLocked(sessionId, enable)
+    }
+
+    private fun recordSessionDecisionLocked(sessionId: String?, enabled: Boolean) {
+        if (sessionId.isNullOrBlank()) {
+            return
+        }
+        sessionDecisions[sessionId] = enabled
     }
 
     private fun shouldEnableSignalExporting(): Boolean {
@@ -87,12 +140,14 @@ internal class SampleRateManager private constructor(
         private const val FLAG_UNSET = -1
         private const val FLAG_ENABLED = 1
         private const val FLAG_DISABLED = 0
+        private const val MAX_TRACKED_SESSION_DECISIONS = 64
 
         internal fun create(
             serviceManager: ServiceManager,
             gateManager: ExporterGateManager,
             centralConfiguration: CentralConfiguration?,
-            configuredSampleRate: Double
+            configuredSampleRate: Double,
+            currentSessionIdProvider: () -> String? = { null }
         ): SampleRateManager {
             val latchName = "Sample rate manager"
             gateManager.createSpanGateLatch(SampleRateManager::class.java, latchName)
@@ -113,7 +168,8 @@ internal class SampleRateManager private constructor(
                 ),
                 serviceManager.getBackgroundWorkService(),
                 NumberTools(),
-                gateManager
+                gateManager,
+                currentSessionIdProvider
             )
         }
     }

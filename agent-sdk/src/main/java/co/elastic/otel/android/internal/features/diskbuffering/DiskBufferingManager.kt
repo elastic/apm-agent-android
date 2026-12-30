@@ -37,6 +37,8 @@ import io.opentelemetry.contrib.disk.buffering.storage.impl.FileLogRecordStorage
 import io.opentelemetry.contrib.disk.buffering.storage.impl.FileMetricStorage
 import io.opentelemetry.contrib.disk.buffering.storage.impl.FileSpanStorage
 import io.opentelemetry.contrib.disk.buffering.storage.impl.FileStorageConfiguration
+import io.opentelemetry.sdk.common.CompletableResultCode
+import io.opentelemetry.sdk.logs.data.LogRecordData
 import io.opentelemetry.sdk.logs.export.LogRecordExporter
 import io.opentelemetry.sdk.metrics.export.MetricExporter
 import io.opentelemetry.sdk.trace.export.SpanExporter
@@ -198,8 +200,15 @@ internal class DiskBufferingManager private constructor(
         toDiskSpanExporter?.let {
             spanExporter!!.setDelegate(it)
         }
-        toDiskLogRecordExporter?.let {
-            logRecordExporter!!.setDelegate(it)
+        toDiskLogRecordExporter?.let { diskExporter ->
+            val directExporter = interceptedLogRecordExporter
+            logRecordExporter!!.setDelegate(
+                if (directExporter != null) {
+                    ReplayBypassLogRecordExporter(diskExporter, directExporter)
+                } else {
+                    diskExporter
+                }
+            )
         }
         toDiskMetricExporter?.let {
             metricExporter!!.setDelegate(it)
@@ -262,6 +271,48 @@ internal class DiskBufferingManager private constructor(
         }
 
         return builder.build()
+    }
+
+    private class ReplayBypassLogRecordExporter(
+        private val diskExporter: LogRecordExporter,
+        private val directExporter: LogRecordExporter
+    ) : LogRecordExporter {
+        override fun export(logs: Collection<LogRecordData>): CompletableResultCode {
+            val replayLogs = ArrayList<LogRecordData>()
+            val standardLogs = ArrayList<LogRecordData>(logs.size)
+            for (record in logs) {
+                if (record.eventName?.startsWith(REPLAY_EVENT_PREFIX) == true) {
+                    replayLogs.add(record)
+                } else {
+                    standardLogs.add(record)
+                }
+            }
+            if (replayLogs.isEmpty()) {
+                return diskExporter.export(standardLogs)
+            }
+            if (standardLogs.isEmpty()) {
+                return directExporter.export(replayLogs)
+            }
+            return CompletableResultCode.ofAll(
+                listOf(diskExporter.export(standardLogs), directExporter.export(replayLogs))
+            )
+        }
+
+        override fun flush(): CompletableResultCode {
+            return CompletableResultCode.ofAll(
+                listOf(diskExporter.flush(), directExporter.flush())
+            )
+        }
+
+        override fun shutdown(): CompletableResultCode {
+            return CompletableResultCode.ofAll(
+                listOf(diskExporter.shutdown(), directExporter.shutdown())
+            )
+        }
+
+        companion object {
+            private const val REPLAY_EVENT_PREFIX = "elastic.replay."
+        }
     }
 
     companion object {

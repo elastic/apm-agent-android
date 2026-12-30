@@ -116,7 +116,7 @@ class ActivityWindowScreenTrackingTest {
         assertThat(load.name).isEqualTo("elastic.app.screen.load")
         assertThat(load.attributes.get(screenName)).isEqualTo("WindowFeatureActivity")
         agent.getOpenTelemetry().logsBridge.get("screen-test").logRecordBuilder().setBody("screen").emit()
-        assertThat(exporters.getFinishedLogRecords().single().attributes.get(screenName)).isEqualTo("WindowFeatureActivity")
+        assertThat(exporters.getApplicationLogs().single().attributes.get(screenName)).isEqualTo("WindowFeatureActivity")
         agent.getOpenTelemetry().getTracer("screen-test").spanBuilder("after-draw").startSpan().end()
         assertThat(exporters.getFinishedSpans().last().parentSpanContext.isValid).isFalse()
         activity.pause().stop().destroy()

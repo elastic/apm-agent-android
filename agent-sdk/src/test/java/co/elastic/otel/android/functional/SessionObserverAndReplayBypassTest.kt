@@ -160,14 +160,17 @@ class SessionObserverAndReplayBypassTest {
             .emit()
 
         await.atMost(Duration.ofSeconds(2)).until {
-            inMemoryExporters.getFinishedLogRecords().size == 2
+            inMemoryExporters.getApplicationLogs().size == 2
         }
 
-        val records = inMemoryExporters.getFinishedLogRecords()
+        val previousSessionIdKey = AttributeKey.stringKey("session.previous_id")
+        val records = inMemoryExporters.getApplicationLogs()
         val replayRecord = records.first { it.eventName == "elastic.replay.event" }
         val defaultRecord = records.first { it.eventName != "elastic.replay.event" }
         assertThat(replayRecord.attributes.get(sessionIdKey)).isEqualTo("session-A")
+        assertThat(replayRecord.attributes.get(previousSessionIdKey)).isNull()
         assertThat(defaultRecord.attributes.get(sessionIdKey)).isEqualTo("session-B")
+        assertThat(defaultRecord.attributes.get(previousSessionIdKey)).isEqualTo("session-A")
     }
 
     @Test
@@ -421,10 +424,16 @@ class SessionObserverAndReplayBypassTest {
             .setBody("{\"type\":5,\"from\":\"C\"}")
             .emit()
 
-        val exportedSessionIds = inMemoryExporters.getFinishedLogRecords().map {
-            it.attributes.get(sessionIdKey)
-        }
-        assertThat(exportedSessionIds).containsExactly("session-sampled-A", "session-sampled-C")
+        val finishedLogs = inMemoryExporters.getFinishedLogRecords()
+        val exportedReplaySessionIds = finishedLogs
+            .filter { it.eventName == "elastic.replay.event" }
+            .map { it.attributes.get(sessionIdKey) }
+        assertThat(exportedReplaySessionIds).containsExactly("session-sampled-A", "session-sampled-C")
+
+        val exportedSessionStartIds = finishedLogs
+            .filter { it.eventName == "session.start" }
+            .map { it.attributes.get(sessionIdKey) }
+        assertThat(exportedSessionStartIds).containsExactly("session-sampled-A", "session-sampled-C")
     }
 
     @Test

@@ -58,7 +58,7 @@ class ManagedElasticOtelAgent private constructor(
     init {
         features.elasticClockManager.initialize()
         features.diskBufferingManager.initialize()
-        features.sessionManager.initialize()
+        features.sessionManager.initialize(openTelemetry.sdk)
         features.exporterGateManager.initialize()
         features.instrumentationManager.initialize(this)
     }

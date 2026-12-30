@@ -963,6 +963,115 @@ class Mp4VideoSinkTest {
     }
 
     @Test
+    fun `retries transient encodeFrame failure with bounded backoff so static screens recover`() {
+        val exporter = InMemoryLogRecordExporter.create()
+        val otel = OpenTelemetrySdk.builder()
+            .setLoggerProvider(
+                SdkLoggerProvider.builder()
+                    .addLogRecordProcessor(SimpleLogRecordProcessor.create(exporter))
+                    .build(),
+            )
+            .build()
+        val emitter = ReplayLogEmitter.create(otel, maxChunkBytes = 262_144)
+        val nowMs = AtomicLong(1_000L)
+        var encodeAttempts = 0
+        val sink = Mp4VideoSink(
+            cacheDir = File(RuntimeEnvironment.getApplication().cacheDir, "mp4-encode-retry-test"),
+            emitter = emitter,
+            config = ReplayConfiguration.builder().setEnabled(true).setSegmentDurationMs(5_000L).build(),
+            encoderFactory = { file, w, h, _, _ ->
+                val delegate = FakeVideoSegmentEncoder(file, w, h)
+                object : VideoSegmentEncoder by delegate {
+                    override fun encodeFrame(bitmap: Bitmap, presentationTimeUs: Long) {
+                        encodeAttempts++
+                        if (encodeAttempts == 1) {
+                            throw IllegalStateException("Transient MediaCodec failure")
+                        }
+                        delegate.encodeFrame(bitmap, presentationTimeUs)
+                    }
+                }
+            },
+            apiLevelProvider = { 33 },
+            scheduler = Handler(Looper.getMainLooper()),
+            clockMs = { nowMs.get() },
+        )
+
+        sink.startSegment("sess-encode-retry", "seg-encode-retry")
+        sink.onFrame(
+            CapturedFrame(
+                bitmap = Bitmap.createBitmap(180, 320, Bitmap.Config.ARGB_8888),
+                timestampMs = 1_000L,
+                sourceWidth = 360,
+                sourceHeight = 640,
+                screenName = "StaticScreen",
+            ),
+        )
+        assertThat(encodeAttempts).isEqualTo(1)
+
+        // Retry #1 after 1s reopens and encodes the retained frame.
+        nowMs.set(2_000L)
+        shadowOf(Looper.getMainLooper()).idleFor(1_000L, TimeUnit.MILLISECONDS)
+        assertThat(encodeAttempts).isEqualTo(2)
+
+        // Static screen remains unchanged for 5s -> segment timer emits recovered video segment.
+        nowMs.set(7_000L)
+        shadowOf(Looper.getMainLooper()).idleFor(5_000L, TimeUnit.MILLISECONDS)
+        assertThat(exporter.finishedLogRecordItems).hasSize(1)
+        sink.close()
+    }
+
+    @Test
+    fun `stops retrying after MAX_ENCODER_OPEN_RETRIES consecutive encodeFrame failures`() {
+        val exporter = InMemoryLogRecordExporter.create()
+        val otel = OpenTelemetrySdk.builder()
+            .setLoggerProvider(
+                SdkLoggerProvider.builder()
+                    .addLogRecordProcessor(SimpleLogRecordProcessor.create(exporter))
+                    .build(),
+            )
+            .build()
+        val emitter = ReplayLogEmitter.create(otel, maxChunkBytes = 262_144)
+        val nowMs = AtomicLong(1_000L)
+        var encodeAttempts = 0
+        val sink = Mp4VideoSink(
+            cacheDir = File(RuntimeEnvironment.getApplication().cacheDir, "mp4-encode-bounded-test"),
+            emitter = emitter,
+            config = ReplayConfiguration.builder().setEnabled(true).setSegmentDurationMs(5_000L).build(),
+            encoderFactory = { file, w, h, _, _ ->
+                val delegate = FakeVideoSegmentEncoder(file, w, h)
+                object : VideoSegmentEncoder by delegate {
+                    override fun encodeFrame(bitmap: Bitmap, presentationTimeUs: Long) {
+                        encodeAttempts++
+                        throw IllegalStateException("Persistent MediaCodec failure #$encodeAttempts")
+                    }
+                }
+            },
+            apiLevelProvider = { 33 },
+            scheduler = Handler(Looper.getMainLooper()),
+            clockMs = { nowMs.get() },
+        )
+
+        sink.startSegment("sess-encode-bounded", "seg-encode-bounded")
+        sink.onFrame(
+            CapturedFrame(
+                bitmap = Bitmap.createBitmap(180, 320, Bitmap.Config.ARGB_8888),
+                timestampMs = 1_000L,
+                sourceWidth = 360,
+                sourceHeight = 640,
+                screenName = "StaticScreen",
+            ),
+        )
+        assertThat(encodeAttempts).isEqualTo(1)
+
+        // Advance well past all exponential backoff delays (1s + 2s + 4s = 7s).
+        nowMs.set(61_000L)
+        shadowOf(Looper.getMainLooper()).idleFor(60_000L, TimeUnit.MILLISECONDS)
+        assertThat(encodeAttempts).isEqualTo(1 + Mp4VideoSink.MAX_ENCODER_OPEN_RETRIES)
+        assertThat(exporter.finishedLogRecordItems).isEmpty()
+        sink.close()
+    }
+
+    @Test
     fun `segment durations and PTS offsets use monotonic clock unaffected by wall-clock jumps`() {
         val exporter = InMemoryLogRecordExporter.create()
         val otel = OpenTelemetrySdk.builder()

@@ -198,6 +198,60 @@ class RealComposeMaskingTest {
     }
 
     @Test
+    fun `softWrap true oversized single glyph in narrow visible-overflow box masks overflow without full blackout`() {
+        val result = renderAndMaskCompose(widthPx = 300, heightPx = 200) { composer, _ ->
+            composeBox(modifier = Modifier.fillMaxSize(), composer = composer) { outer, _ ->
+                composeBox(modifier = Modifier.width(1.dp), composer = outer) { inner, _ ->
+                    composeBasicText(
+                        text = "W",
+                        style = TextStyle(
+                            color = androidx.compose.ui.graphics.Color.Red,
+                            fontSize = 40.sp,
+                        ),
+                        overflow = TextOverflow.Visible,
+                        softWrap = true,
+                        composer = inner,
+                    )
+                }
+            }
+        }
+
+        assertThat(result.paintedPixelsBeforeMask).isGreaterThan(0)
+        assertThat(result.paintedPixelsOutsideBox(Rect(0, 0, 1, 200))).isGreaterThan(0)
+        assertThat(result.masks).isNotEmpty()
+        assertThat(result.masks).doesNotContain(result.composeBounds)
+        assertThat(result.masks.maxOf { it.bottom }).isLessThan(120)
+        assertThat(result.leakedPixelsAfterMask).isEqualTo(0)
+    }
+
+    @Test
+    fun `softWrap true wrapping visible-overflow text in fixed-width column stays horizontally tight`() {
+        val result = renderAndMaskCompose(widthPx = 400, heightPx = 200) { composer, _ ->
+            composeBox(modifier = Modifier.fillMaxSize(), composer = composer) { outer, _ ->
+                composeBox(modifier = Modifier.width(120.dp), composer = outer) { inner, _ ->
+                    composeBasicText(
+                        text = "Hello world wraps cleanly across multiple lines",
+                        modifier = Modifier.width(120.dp),
+                        style = TextStyle(
+                            color = androidx.compose.ui.graphics.Color.Red,
+                            fontSize = 16.sp,
+                        ),
+                        overflow = TextOverflow.Visible,
+                        softWrap = true,
+                        composer = inner,
+                    )
+                }
+            }
+        }
+
+        assertThat(result.paintedPixelsBeforeMask).isGreaterThan(0)
+        assertThat(result.masks).isNotEmpty()
+        assertThat(result.masks).doesNotContain(result.composeBounds)
+        assertThat(result.masks.maxOf { it.right }).isLessThanOrEqualTo(120)
+        assertThat(result.leakedPixelsAfterMask).isEqualTo(0)
+    }
+
+    @Test
     fun `short fitting visible overflow text stays tightly masked without full clipRect blackout`() {
         val result = renderAndMaskCompose(widthPx = 600, heightPx = 200) { composer, _ ->
             composeBox(modifier = Modifier.fillMaxSize(), composer = composer) { outer, _ ->

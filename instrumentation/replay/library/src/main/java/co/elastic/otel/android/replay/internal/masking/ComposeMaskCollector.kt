@@ -518,7 +518,7 @@ internal object ComposeMaskCollector {
         val hitMaxWidth = constraints.hasBoundedWidth && result.size.width >= constraints.maxWidth
         val hitMaxHeight = constraints.hasBoundedHeight && result.size.height >= constraints.maxHeight
 
-        val canOverflowHorizontally = !input.softWrap && hitMaxWidth
+        val canOverflowHorizontally = hitMaxWidth && (!input.softWrap || hasLineHorizontalOverflow(result))
         val canOverflowVertically = if (input.softWrap) {
             hitMaxHeight ||
                 (input.maxLines < Int.MAX_VALUE && (hitMaxWidth || explicitLineCount > input.maxLines))
@@ -531,6 +531,19 @@ internal object ComposeMaskCollector {
             canOverflowVertically = canOverflowVertically,
             canExtendLeft = canOverflowHorizontally && canHorizontalOverflowExtendLeft(result),
         )
+    }
+
+    private fun hasLineHorizontalOverflow(result: TextLayoutResult): Boolean {
+        if (result.didOverflowWidth) {
+            return true
+        }
+        val maxWidth = result.layoutInput.constraints.maxWidth.toFloat()
+        for (line in 0 until result.lineCount) {
+            if (result.getLineLeft(line) < 0f || result.getLineRight(line) > maxWidth) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun buildVisibleOverflowStrip(

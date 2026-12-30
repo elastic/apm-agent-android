@@ -148,7 +148,12 @@ internal class Mp4VideoSink(
             }
         } catch (t: Throwable) {
             logger.debug("Failed to encode MP4 replay frame", t)
-            discardActiveVideo()
+            discardActiveVideo(releaseRetainedBitmap = false, resetRetryState = false)
+            lastScreenName = frame.screenName
+            retainLastFrameBitmap(frame.bitmap)
+            if (!scheduleEncoderRetry()) {
+                releaseLastFrameBitmap()
+            }
         } finally {
             frame.bitmap.recycle()
         }
@@ -204,7 +209,14 @@ internal class Mp4VideoSink(
             }
         } catch (t: Throwable) {
             logger.debug("Failed to finalize static MP4 replay segment", t)
-            discardActiveVideo()
+            if (reseedNextSegment && lastFrameBitmap?.isRecycled == false) {
+                discardActiveVideo(releaseRetainedBitmap = false, resetRetryState = false)
+                if (!scheduleEncoderRetry()) {
+                    releaseLastFrameBitmap()
+                }
+            } else {
+                discardActiveVideo()
+            }
         }
     }
 
@@ -263,7 +275,10 @@ internal class Mp4VideoSink(
                 encoderSeededFromStaticRotation = true
             } catch (t: Throwable) {
                 logger.debug("Failed to seed retried H.264 encoder", t)
-                discardActiveVideo()
+                discardActiveVideo(releaseRetainedBitmap = false, resetRetryState = false)
+                if (!scheduleEncoderRetry()) {
+                    releaseLastFrameBitmap()
+                }
             }
         } else {
             scheduleEncoderRetry()
@@ -310,7 +325,6 @@ internal class Mp4VideoSink(
             activeEncoder = encoder
             activeInputWidth = width
             activeInputHeight = height
-            encoderRetryAttempts = 0
             scheduler?.removeCallbacks(encoderRetryRunnable)
             videoStartMs = startTimestampMs
             videoStartMonotonicMs = startMonotonicMs
@@ -334,6 +348,7 @@ internal class Mp4VideoSink(
         ptsUs: Long,
     ) {
         encoder.encodeFrame(bitmap, ptsUs)
+        encoderRetryAttempts = 0
         previousFramePtsUs = lastFramePtsUs
         lastFramePtsUs = ptsUs
     }
@@ -425,16 +440,23 @@ internal class Mp4VideoSink(
         }
     }
 
-    private fun discardActiveVideo() {
+    private fun discardActiveVideo(
+        releaseRetainedBitmap: Boolean = true,
+        resetRetryState: Boolean = true,
+    ) {
         scheduler?.removeCallbacks(rotationRunnable)
-        scheduler?.removeCallbacks(encoderRetryRunnable)
-        encoderRetryAttempts = 0
+        if (resetRetryState) {
+            scheduler?.removeCallbacks(encoderRetryRunnable)
+            encoderRetryAttempts = 0
+        }
         encoderSeededFromStaticRotation = false
         activeInputWidth = 0
         activeInputHeight = 0
         previousFramePtsUs = -1L
         lastFramePtsUs = -1L
-        releaseLastFrameBitmap()
+        if (releaseRetainedBitmap) {
+            releaseLastFrameBitmap()
+        }
         val encoder = activeEncoder ?: return
         activeEncoder = null
         try {

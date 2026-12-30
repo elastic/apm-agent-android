@@ -4,8 +4,7 @@
     "local>elastic/renovate-config"
   ],
   "addLabels": [
-    "dependencies",
-    "oblt-aw/ai/merge-ready"
+    "dependencies"
   ],
   "ignorePaths": [
     ".ci/**",
@@ -64,6 +63,13 @@
         "net.bytebuddy:*"
       ],
       "allowedVersions": "!/-jdk5$/"
+    },
+    {
+      "description": "JUnit 6 requires Java 17, and the JVM modules run their tests on Java 11",
+      "matchPackageNames": [
+        "org.junit:junit-bom"
+      ],
+      "allowedVersions": "<6"
     }
   ]
 }

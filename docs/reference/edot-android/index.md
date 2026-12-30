@@ -84,9 +84,11 @@ For [distributed tracing](#distributed-tracing) to work properly, your applicati
 
 ### Sessions [sessions]
 
-A session groups telemetry data within a time frame when your application is active by adding a `session.id` attribute to all the spans and logs that come out of your application. This helps limit the volume of data you need to look at when investigating the steps that led to an error within your app. It can also give you insight into the common actions performed on each use.
+A session groups telemetry data within a time frame when your application is active by adding a `session.id` attribute to the spans and logs that come out of your application. This helps limit the volume of data you need to look at when investigating the steps that led to an error within your app. It can also give you insight into the common actions performed on each use.
 
 A session is created when no previous session exists or when the previous one has expired. Sessions expire after 30 minutes of inactivity. If there's constant activity on an app, the session will live up to a maximum of 4 hours.
+
+{applies_to}`edot_android: ga 1.12.0` Each time a session starts, EDOT Android sends a `session.start` log event with the new `session.id`, so you can count sessions in {{kib}}. When a previous session ID is available, EDOT Android adds it as `session.previous_id` to the `session.start` event and to the spans and log records your app generates during the session. You can use this attribute to connect consecutive sessions from the same installation. If a span or log record already has a `session.id`, for example one your app sets, EDOT Android keeps it, adds no `session.previous_id` to it, and doesn't count it as session activity.
 
 ### Dynamic configuration [dynamic-configuration]
 

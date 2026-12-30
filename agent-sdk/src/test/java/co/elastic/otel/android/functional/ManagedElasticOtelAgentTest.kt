@@ -55,10 +55,16 @@ import io.opentelemetry.sdk.testing.assertj.OpenTelemetryAssertions.assertThat
 import io.opentelemetry.sdk.trace.SpanProcessor
 import io.opentelemetry.sdk.trace.export.BatchSpanProcessor
 import io.opentelemetry.sdk.trace.export.SpanExporter
+import io.opentelemetry.semconv.incubating.SessionIncubatingEvents
 import java.io.File
 import java.io.IOException
 import java.time.Duration
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import org.awaitility.core.ConditionTimeoutException
 import org.awaitility.kotlin.await
@@ -133,13 +139,13 @@ class ManagedElasticOtelAgentTest {
         sendLog()
         sendMetric()
         assertThat(inMemoryExporters.getFinishedSpans()).hasSize(1)
-        assertThat(inMemoryExporters.getFinishedLogRecords()).hasSize(1)
+        assertThat(getApplicationLogs()).hasSize(1)
         assertThat(inMemoryExporters.getFinishedMetrics()).hasSize(1)
-        val resources = listOf(
-            inMemoryExporters.getFinishedSpans().single().resource,
-            inMemoryExporters.getFinishedLogRecords().single().resource,
-            inMemoryExporters.getFinishedMetrics().single().resource
-        )
+        val resources = buildList {
+            add(inMemoryExporters.getFinishedSpans().single().resource)
+            addAll(inMemoryExporters.getFinishedLogRecords().map { it.resource })
+            add(inMemoryExporters.getFinishedMetrics().single().resource)
+        }
         for (resource in resources) {
             assertThat(resource.getAttribute(AttributeKey.stringKey("data_stream.dataset")))
                 .isEqualTo(dataset)
@@ -174,14 +180,14 @@ class ManagedElasticOtelAgentTest {
 
         val waitTimeMillis2 = awaitAndTrackTimeMillis {
             inMemoryExporters.getFinishedSpans().isNotEmpty()
-                    && inMemoryExporters.getFinishedLogRecords().isNotEmpty()
+                    && getApplicationLogs().isNotEmpty()
                     && inMemoryExporters.getFinishedMetrics().isNotEmpty()
         }
         assertThat(waitTimeMillis2).isLessThan(2000)
 
         // Now we should see the previously-stored signals exported.
         assertThat(inMemoryExporters.getFinishedSpans()).hasSize(1)
-        assertThat(inMemoryExporters.getFinishedLogRecords()).hasSize(1)
+        assertThat(getApplicationLogs()).hasSize(1)
         assertThat(inMemoryExporters.getFinishedMetrics()).hasSize(1)
     }
 
@@ -197,14 +203,14 @@ class ManagedElasticOtelAgentTest {
 
         val waitTimeMillis = awaitAndTrackTimeMillis {
             inMemoryExporters.getFinishedSpans().isNotEmpty()
-                    && inMemoryExporters.getFinishedLogRecords().isNotEmpty()
+                    && getApplicationLogs().isNotEmpty()
                     && inMemoryExporters.getFinishedMetrics().isNotEmpty()
         }
         assertThat(waitTimeMillis).isLessThan(1500)
 
         // We should see the previously-stored signals exported.
         assertThat(inMemoryExporters.getFinishedSpans()).hasSize(1)
-        assertThat(inMemoryExporters.getFinishedLogRecords()).hasSize(1)
+        assertThat(getApplicationLogs()).hasSize(1)
         assertThat(inMemoryExporters.getFinishedMetrics()).hasSize(1)
     }
 
@@ -230,7 +236,7 @@ class ManagedElasticOtelAgentTest {
 
         // The signals should have gotten exported right away.
         assertThat(inMemoryExporters.getFinishedSpans()).hasSize(1)
-        assertThat(inMemoryExporters.getFinishedLogRecords()).hasSize(1)
+        assertThat(getApplicationLogs()).hasSize(1)
         assertThat(inMemoryExporters.getFinishedMetrics()).hasSize(1)
     }
 
@@ -246,7 +252,7 @@ class ManagedElasticOtelAgentTest {
 
         val waitTimeMillis = awaitAndTrackTimeMillis {
             inMemoryExporters.getFinishedSpans().size == 1 &&
-                    inMemoryExporters.getFinishedLogRecords().size == 1 &&
+                    getApplicationLogs().size == 1 &&
                     inMemoryExporters.getFinishedMetrics().size == 1
         }
 
@@ -449,14 +455,14 @@ class ManagedElasticOtelAgentTest {
             inMemoryExporters.getFinishedSpans().isNotEmpty()
         }
         await.until {
-            inMemoryExporters.getFinishedLogRecords().isNotEmpty()
+            getApplicationLogs().isNotEmpty()
         }
 
         val spanData = inMemoryExporters.getFinishedSpans().first()
         assertThat(spanData).startsAt(
             expectedCurrentTime * 1_000_000
         ).hasAttributes(SPAN_DEFAULT_ATTRIBUTES)
-        val logRecordData = inMemoryExporters.getFinishedLogRecords().first()
+        val logRecordData = getApplicationLogs().first()
         assertThat(logRecordData).hasTimestamp(expectedCurrentTime * 1_000_000)
             .hasObservedTimestamp(currentTime.get() * 1_000_000)
             .hasAttributes(LOG_DEFAULT_ATTRIBUTES)
@@ -469,13 +475,13 @@ class ManagedElasticOtelAgentTest {
         sendMetric()
 
         assertThat(inMemoryExporters.getFinishedSpans()).hasSize(1)
-        assertThat(inMemoryExporters.getFinishedLogRecords()).hasSize(1)
+        assertThat(getApplicationLogs()).hasSize(1)
         assertThat(inMemoryExporters.getFinishedMetrics()).hasSize(1)
 
         assertThat(inMemoryExporters.getFinishedSpans().first()).startsAt(
             expectedCurrentTime * 1_000_000
         ).hasAttributes(SPAN_DEFAULT_ATTRIBUTES)
-        assertThat(inMemoryExporters.getFinishedLogRecords().first())
+        assertThat(getApplicationLogs().first())
             .hasTimestamp(0)
             .hasObservedTimestamp(expectedCurrentTime * 1_000_000)
             .hasAttributes(LOG_DEFAULT_ATTRIBUTES)
@@ -524,14 +530,14 @@ class ManagedElasticOtelAgentTest {
             inMemoryExporters.getFinishedSpans().isNotEmpty()
         }
         await.until {
-            inMemoryExporters.getFinishedLogRecords().isNotEmpty()
+            getApplicationLogs().isNotEmpty()
         }
 
         val spanData = inMemoryExporters.getFinishedSpans().first()
         assertThat(spanData).startsAt(
             expectedCurrentTime * 1_000_000
         ).hasAttributes(SPAN_DEFAULT_ATTRIBUTES)
-        val logRecordData = inMemoryExporters.getFinishedLogRecords().first()
+        val logRecordData = getApplicationLogs().first()
         assertThat(logRecordData).hasTimestamp(expectedCurrentTime * 1_000_000)
             .hasObservedTimestamp(currentTime.get() * 1_000_000)
             .hasAttributes(LOG_DEFAULT_ATTRIBUTES)
@@ -546,15 +552,15 @@ class ManagedElasticOtelAgentTest {
             inMemoryExporters.getFinishedSpans().isNotEmpty()
         }
         await.until {
-            inMemoryExporters.getFinishedLogRecords().isNotEmpty()
+            getApplicationLogs().isNotEmpty()
         }
         assertThat(inMemoryExporters.getFinishedSpans()).hasSize(1)
-        assertThat(inMemoryExporters.getFinishedLogRecords()).hasSize(1)
+        assertThat(getApplicationLogs()).hasSize(1)
 
         assertThat(inMemoryExporters.getFinishedSpans().first()).startsAt(
             expectedCurrentTime * 1_000_000
         ).hasAttributes(SPAN_DEFAULT_ATTRIBUTES)
-        assertThat(inMemoryExporters.getFinishedLogRecords().first())
+        assertThat(getApplicationLogs().first())
             .hasTimestamp(0)
             .hasObservedTimestamp(expectedCurrentTime * 1_000_000)
             .hasAttributes(LOG_DEFAULT_ATTRIBUTES)
@@ -592,14 +598,14 @@ class ManagedElasticOtelAgentTest {
 
         // Everything's exported right away
         assertThat(inMemoryExporters.getFinishedSpans()).hasSize(1)
-        assertThat(inMemoryExporters.getFinishedLogRecords()).hasSize(1)
+        assertThat(getApplicationLogs()).hasSize(1)
         assertThat(inMemoryExporters.getFinishedMetrics()).hasSize(1)
 
         val spanData = inMemoryExporters.getFinishedSpans().first()
         assertThat(spanData).startsAt(
             expectedCurrentTime * 1_000_000
         ).hasAttributes(SPAN_DEFAULT_ATTRIBUTES)
-        val logRecordData = inMemoryExporters.getFinishedLogRecords().first()
+        val logRecordData = getApplicationLogs().first()
         assertThat(logRecordData).hasTimestamp(0)
             .hasObservedTimestamp(expectedCurrentTime * 1_000_000)
             .hasAttributes(LOG_DEFAULT_ATTRIBUTES)
@@ -639,7 +645,7 @@ class ManagedElasticOtelAgentTest {
 
         val waitTimeMillis = awaitAndTrackTimeMillis {
             inMemoryExporters.getFinishedSpans().isNotEmpty()
-                    && inMemoryExporters.getFinishedLogRecords().isNotEmpty()
+                    && getApplicationLogs().isNotEmpty()
         }
 
         assertThat(waitTimeMillis).isBetween(2500, 3500)
@@ -647,7 +653,7 @@ class ManagedElasticOtelAgentTest {
         assertThat(spanData).startsAt(
             currentTime.get() * 1_000_000
         ).hasAttributes(SPAN_DEFAULT_ATTRIBUTES)
-        val logRecordData = inMemoryExporters.getFinishedLogRecords().first()
+        val logRecordData = getApplicationLogs().first()
         assertThat(logRecordData)
             .hasTimestamp(0)
             .hasObservedTimestamp(currentTime.get() * 1_000_000)
@@ -660,6 +666,8 @@ class ManagedElasticOtelAgentTest {
         val currentTime = AtomicLong(12345)
         val systemTimeProvider = spyk(SystemTimeProvider())
         val bufferSize = 10
+        // The session.start event occupies the first slot in the log buffer.
+        val applicationLogCount = bufferSize - 1
         every { systemTimeProvider.getCurrentTimeMillis() }.answers {
             currentTime.get()
         }
@@ -677,6 +685,8 @@ class ManagedElasticOtelAgentTest {
 
         repeat(bufferSize) {
             sendSpan()
+        }
+        repeat(applicationLogCount) {
             sendLog()
         }
 
@@ -690,17 +700,18 @@ class ManagedElasticOtelAgentTest {
 
         val waitTimeMillis = awaitAndTrackTimeMillis {
             inMemoryExporters.getFinishedSpans().isNotEmpty()
-                    && inMemoryExporters.getFinishedLogRecords().isNotEmpty()
+                    && getApplicationLogs().isNotEmpty()
         }
 
         assertThat(waitTimeMillis).isLessThan(1000)
         assertThat(inMemoryExporters.getFinishedSpans()).hasSize(bufferSize + 1)
         assertThat(inMemoryExporters.getFinishedLogRecords()).hasSize(bufferSize + 1)
+        assertThat(getApplicationLogs()).hasSize(applicationLogCount + 1)
         val spanData = inMemoryExporters.getFinishedSpans().first()
         assertThat(spanData).startsAt(
             currentTime.get() * 1_000_000
         ).hasAttributes(SPAN_DEFAULT_ATTRIBUTES)
-        val logRecordData = inMemoryExporters.getFinishedLogRecords().first()
+        val logRecordData = getApplicationLogs().first()
         assertThat(logRecordData)
             .hasTimestamp(0)
             .hasObservedTimestamp(currentTime.get() * 1_000_000)
@@ -727,10 +738,11 @@ class ManagedElasticOtelAgentTest {
 
         verifySessionId(inMemoryExporters.getFinishedSpans().first().attributes, "first-id")
         verifySessionId(
-            inMemoryExporters.getFinishedLogRecords().first().attributes,
+            getApplicationLogs().first().attributes,
             "first-id"
         )
         verify(exactly = 1) { sessionIdGenerator.generate() }
+        verifySessionId(getSessionStarts().single().attributes, "first-id")
 
         // Reset and verify that the id has been cached for just under the time limit.
         clearMocks(sessionIdGenerator)
@@ -748,10 +760,11 @@ class ManagedElasticOtelAgentTest {
 
         verifySessionId(inMemoryExporters.getFinishedSpans().first().attributes, "first-id")
         verifySessionId(
-            inMemoryExporters.getFinishedLogRecords().first().attributes,
+            getApplicationLogs().first().attributes,
             "first-id"
         )
         verify(exactly = 0) { sessionIdGenerator.generate() } // Was retrieved from cache.
+        assertThat(getSessionStarts()).isEmpty()
 
         // Reset and verify that the id expires after an idle period of time
         clearMocks(sessionIdGenerator)
@@ -769,12 +782,25 @@ class ManagedElasticOtelAgentTest {
         sendLog()
 
         val finishedSpanItems = inMemoryExporters.getFinishedSpans()
-        val finishedLogRecordItems = inMemoryExporters.getFinishedLogRecords()
+        val finishedLogRecordItems = getApplicationLogs()
         verifySessionId(finishedSpanItems.first().attributes, "first-id")
-        verifySessionId(finishedSpanItems[1].attributes, "second-id")
+        verifySessionId(finishedSpanItems[1].attributes, "second-id", "first-id")
         verifySessionId(finishedLogRecordItems.first().attributes, "first-id")
-        verifySessionId(finishedLogRecordItems[1].attributes, "second-id")
+        verifySessionId(finishedLogRecordItems[1].attributes, "second-id", "first-id")
         verify(exactly = 1) { sessionIdGenerator.generate() } // Was regenerated after idle time.
+        verifySessionId(getSessionStarts().single().attributes, "second-id", "first-id")
+
+        closeAgent()
+        agent = initialize(
+            sessionIdGenerator = { sessionIdGenerator.generate() },
+            systemTimeProvider = systemTimeProvider,
+        )
+        awaitForOpenGates()
+        sendSpan()
+        sendLog()
+        verifySessionId(inMemoryExporters.getFinishedSpans().single().attributes, "second-id", "first-id")
+        verifySessionId(getApplicationLogs().single().attributes, "second-id", "first-id")
+        assertThat(getSessionStarts()).isEmpty()
 
         // Reset and verify that the id expires 4 hours regardless of not enough idle time.
         clearMocks(sessionIdGenerator)
@@ -785,21 +811,168 @@ class ManagedElasticOtelAgentTest {
         repeat(18) { // each idle time 30 min
             currentTimeMillis.set(currentTimeMillis.get() + timeLimitMillis - 1)
             sendSpan()
+            sendLog()
         }
 
         val spanItems = inMemoryExporters.getFinishedSpans()
         var position = 0
         repeat(8) {
-            verifySessionId(spanItems[position].attributes, "second-id")
+            verifySessionId(spanItems[position].attributes, "second-id", "first-id")
             position++
         }
         repeat(8) {
-            verifySessionId(spanItems[position].attributes, "third-id")
+            verifySessionId(spanItems[position].attributes, "third-id", "second-id")
             position++
         }
-        verifySessionId(spanItems[16].attributes, "third-id")
-        verifySessionId(spanItems[17].attributes, "fourth-id")
+        verifySessionId(spanItems[16].attributes, "third-id", "second-id")
+        verifySessionId(spanItems[17].attributes, "fourth-id", "third-id")
+        val starts = getSessionStarts()
+        assertThat(starts).hasSize(2)
+        verifySessionId(starts[0].attributes, "third-id", "second-id")
+        verifySessionId(starts[1].attributes, "fourth-id", "third-id")
+        getApplicationLogs().forEachIndexed { index, log ->
+            assertThat(log.attributes.get(AttributeKey.stringKey("session.id")))
+                .isEqualTo(spanItems[index].attributes.get(AttributeKey.stringKey("session.id")))
+            assertThat(log.attributes.get(AttributeKey.stringKey("session.previous_id")))
+                .isEqualTo(spanItems[index].attributes.get(AttributeKey.stringKey("session.previous_id")))
+        }
     }
+
+    @Test
+    fun `Records keep caller supplied session attributes`() {
+        val currentTime = AtomicLong(1)
+        val timeProvider = spyk(SystemTimeProvider())
+        every { timeProvider.getCurrentTimeMillis() } answers { currentTime.get() }
+        val id = AtomicInteger()
+        agent = initialize(
+            sessionIdGenerator = { "session-${id.incrementAndGet()}" },
+            systemTimeProvider = timeProvider
+        )
+        awaitForOpenGates()
+        sendSpan()
+        currentTime.addAndGet(TimeUnit.MINUTES.toMillis(30))
+        sendLog()
+        verifySessionId(getApplicationLogs().single().attributes, "session-2", "session-1")
+        inMemoryExporters.resetExporters()
+
+        val previousIds = listOf(null, "caller-previous-id")
+        previousIds.forEach { previousId ->
+            val attributes = Attributes.builder().put("session.id", "caller-id").apply {
+                previousId?.let { put("session.previous_id", it) }
+            }.build()
+            agent.getOpenTelemetry().getTracer("TestTracer")
+                .spanBuilder("caller-session")
+                .setAllAttributes(attributes)
+                .startSpan()
+                .end()
+            agent.getOpenTelemetry().logsBridge.get("LoggerScope").logRecordBuilder()
+                .setAllAttributes(attributes)
+                .setBody("Caller session")
+                .emit()
+        }
+        sendSpan()
+        sendLog()
+
+        val spans = inMemoryExporters.getFinishedSpans()
+        val logs = getApplicationLogs()
+        assertThat(spans).hasSize(3)
+        assertThat(logs).hasSize(3)
+        previousIds.forEachIndexed { index, previousId ->
+            verifySessionId(spans[index].attributes, "caller-id", previousId)
+            verifySessionId(logs[index].attributes, "caller-id", previousId)
+        }
+        verifySessionId(spans.last().attributes, "session-2", "session-1")
+        verifySessionId(logs.last().attributes, "session-2", "session-1")
+    }
+
+    @Test
+    fun `Concurrent records rotate once and keep session identity paired`() {
+        val currentTime = AtomicLong(1)
+        val timeProvider = spyk(SystemTimeProvider())
+        every { timeProvider.getCurrentTimeMillis() } answers { currentTime.get() }
+        val id = AtomicInteger()
+        agent = initialize(
+            sessionIdGenerator = { "session-${id.incrementAndGet()}" },
+            systemTimeProvider = timeProvider
+        )
+        awaitForOpenGates()
+        sendSpan()
+        verifySessionId(getSessionStarts().single().attributes, "session-1")
+        inMemoryExporters.resetExporters()
+        currentTime.addAndGet(TimeUnit.MINUTES.toMillis(30))
+        val workers = 8
+        val barrier = CyclicBarrier(workers)
+        val executor = Executors.newFixedThreadPool(workers)
+        try {
+            val tasks = (1..workers).map {
+                executor.submit {
+                    barrier.await(5, TimeUnit.SECONDS)
+                    sendSpan()
+                    sendLog()
+                }
+            }
+            tasks.forEach { it.get(10, TimeUnit.SECONDS) }
+        } finally {
+            executor.shutdownNow()
+        }
+        assertThat(id.get()).isEqualTo(2)
+        assertThat(inMemoryExporters.getFinishedSpans()).hasSize(workers)
+        assertThat(getApplicationLogs()).hasSize(workers)
+        assertThat(getSessionStarts()).hasSize(1)
+        inMemoryExporters.getFinishedSpans().forEach {
+            verifySessionId(it.attributes, "session-2", "session-1")
+        }
+        inMemoryExporters.getFinishedLogRecords().forEach {
+            verifySessionId(it.attributes, "session-2", "session-1")
+        }
+    }
+
+    @Test
+    fun `Start event keeps its session when emission overlaps another rotation`() {
+        val currentTime = AtomicLong(1)
+        val timeProvider = spyk(SystemTimeProvider())
+        every { timeProvider.getCurrentTimeMillis() } answers { currentTime.get() }
+        val id = AtomicInteger()
+        val firstEvent = AtomicBoolean(true)
+        val intercepted = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        agent = initialize(
+            sessionIdGenerator = { "session-${id.incrementAndGet()}" },
+            systemTimeProvider = timeProvider,
+            logRecordAttributesInterceptor = { attributes ->
+                if (firstEvent.compareAndSet(true, false)) {
+                    intercepted.countDown()
+                    check(resume.await(10, TimeUnit.SECONDS))
+                }
+                attributes
+            }
+        )
+        awaitForOpenGates()
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val first = executor.submit { sendSpan() }
+            assertThat(intercepted.await(5, TimeUnit.SECONDS)).isTrue()
+            currentTime.addAndGet(TimeUnit.MINUTES.toMillis(30))
+            executor.submit { sendLog() }.get(5, TimeUnit.SECONDS)
+            resume.countDown()
+            first.get(5, TimeUnit.SECONDS)
+        } finally {
+            resume.countDown()
+            executor.shutdownNow()
+        }
+        assertThat(id.get()).isEqualTo(2)
+        val starts = getSessionStarts().associateBy {
+            it.attributes.get(AttributeKey.stringKey("session.id"))
+        }
+        assertThat(getSessionStarts()).hasSize(2)
+        verifySessionId(starts.getValue("session-1").attributes, "session-1")
+        verifySessionId(starts.getValue("session-2").attributes, "session-2", "session-1")
+        verifySessionId(inMemoryExporters.getFinishedSpans().single().attributes, "session-1")
+        verifySessionId(getApplicationLogs().single().attributes, "session-2", "session-1")
+    }
+
+    private fun getSessionStarts() = inMemoryExporters.getFinishedLogRecords()
+        .filter { it.eventName == SessionIncubatingEvents.SESSION_START }
 
     private fun initialize(
         application: Application = RuntimeEnvironment.getApplication(),
@@ -810,7 +983,8 @@ class ManagedElasticOtelAgentTest {
         gateSignalBufferSize: Int? = null,
         sessionIdGenerator: SessionIdGenerator? = null,
         processorFactory: ProcessorFactory = simpleProcessorFactory,
-        resourceInterceptor: Interceptor<Resource>? = null
+        resourceInterceptor: Interceptor<Resource>? = null,
+        logRecordAttributesInterceptor: Interceptor<Attributes> = Interceptor.noop()
     ): ManagedElasticOtelAgent {
         val featuresBuilder =
             ManagedElasticOtelAgent.ManagedFeatures.Builder(application)
@@ -819,14 +993,16 @@ class ManagedElasticOtelAgentTest {
         sessionIdGenerator?.let { featuresBuilder.setSessionIdGenerator(it) }
         gateSignalBufferSize?.let { featuresBuilder.setGateSignalBufferSize(it) }
         return ManagedElasticOtelAgent.Builder()
+            .addLogRecordAttributesInterceptor(logRecordAttributesInterceptor)
             .setProcessorFactory(processorFactory)
             .setExporterProvider(inMemoryExporters)
             .apply { resourceInterceptor?.let { setResourceInterceptor(it) } }
             .build(serviceManager, featuresBuilder.build(serviceManager, systemTimeProvider))
     }
 
-    private fun verifySessionId(attributes: Attributes, value: String) {
+    private fun verifySessionId(attributes: Attributes, value: String, previousId: String? = null) {
         assertThat(attributes.get(AttributeKey.stringKey("session.id"))).isEqualTo(value)
+        assertThat(attributes.get(AttributeKey.stringKey("session.previous_id"))).isEqualTo(previousId)
     }
 
     private fun sendSpan(name: String = "span-name") {
@@ -904,4 +1080,6 @@ class ManagedElasticOtelAgentTest {
                 .build()
         }
     }
+
+    private fun getApplicationLogs() = inMemoryExporters.getApplicationLogs()
 }

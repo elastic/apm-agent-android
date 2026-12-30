@@ -21,9 +21,10 @@ class InstrumentationTest {
 
             agentRule.flushLogs().join(5, TimeUnit.SECONDS)
 
-            val finishedLogRecords = agentRule.getFinishedLogRecords()
-            Assertions.assertThat(finishedLogRecords).hasSize(1)
-            OpenTelemetryAssertions.assertThat(finishedLogRecords.first())
+            val androidLog = agentRule.getFinishedLogRecords().single {
+                it.attributes.get(AttributeKey.stringKey("android.log.tag")) == "elastic"
+            }
+            OpenTelemetryAssertions.assertThat(androidLog)
                 .hasBody("My log")
                 .hasAttributesSatisfying {
                     Assertions.assertThat(it.get(AttributeKey.stringKey("android.log.tag"))).isEqualTo("elastic")

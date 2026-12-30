@@ -37,6 +37,10 @@ class InMemoryExporterProvider : ExporterProvider {
         return logRecordExporter.get().finishedLogRecordItems
     }
 
+    fun getApplicationLogs(): List<LogRecordData> {
+        return getFinishedLogRecords().filter { it.eventName != "session.start" }
+    }
+
     fun getFinishedMetrics(): List<MetricData> {
         return metricExporter.get().finishedMetricItems
     }
